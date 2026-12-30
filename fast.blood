@@ -1,0 +1,872 @@
+/// Zero-allocation INI validator, statistics scanner, and raw key extractor.
+/// Every entry point operates strictly on stack scalars and borrowed byte/string views,
+/// verified under `@budget(max_heap_allocs: 0)`.
+namespace ini
+
+/// Summary counters produced by `scan_stats` with zero heap allocations.
+@derive(Copy, Eq, Show)
+pub struct IniStats {
+    pub sections: u64,
+    pub keys: u64,
+    pub comments: u64,
+    pub lines: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ByteCursor {
+    priv pos: u64,
+    priv line: u64,
+    priv col: u64,
+}
+
+@inline
+priv fn bc_init(bytes: [u8]) -> ByteCursor {
+    let pos: u64 = if bytes.len() >= 3u64
+        && bytes[0u64] == 0xefu8
+        && bytes[1u64] == 0xbbu8
+        && bytes[2u64] == 0xbfu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    ByteCursor { pos, line: 1u64, col: 1u64 }
+}
+
+@inline
+priv fn bc_eof(bytes: [u8], c: ByteCursor) -> bool {
+    c.pos >= bytes.len()
+}
+
+@inline
+priv fn bc_peek(bytes: [u8], c: ByteCursor) -> u8 {
+    bytes[c.pos]
+}
+
+@inline
+priv fn bc_adv(bytes: [u8], mut c: ByteCursor) -> u8 {
+    let b: u8 = bytes[c.pos]
+    c.pos += 1u64
+    if b == '\n' {
+        c.line += 1u64
+        c.col = 1u64
+    } else if (b & 0xc0u8) != 0x80u8 {
+        c.col += 1u64
+    }
+    b
+}
+
+@inline
+priv fn bc_err(c: ByteCursor, kind: IniErrorKind) -> IniError {
+    IniError.at(c.line, c.col, c.pos, kind)
+}
+
+@inline
+priv fn bc_skip_hws(bytes: [u8], mut c: ByteCursor) {
+    while !bc_eof(bytes, c) && is_hws(bc_peek(bytes, c)) {
+        let _ = bc_adv(bytes, mut c)
+    }
+}
+
+@inline
+priv fn bc_skip_eol(bytes: [u8], mut c: ByteCursor) {
+    if !bc_eof(bytes, c) {
+        let b: u8 = bc_peek(bytes, c)
+        if b == '\r' {
+            let _ = bc_adv(bytes, mut c)
+            if !bc_eof(bytes, c) && bc_peek(bytes, c) == '\n' {
+                let _ = bc_adv(bytes, mut c)
+            }
+        } else if b == '\n' {
+            let _ = bc_adv(bytes, mut c)
+        }
+    }
+}
+
+@inline
+priv fn bc_skip_comment(bytes: [u8], mut c: ByteCursor) {
+    while !bc_eof(bytes, c) && !is_line_break(bc_peek(bytes, c)) {
+        let _ = bc_adv(bytes, mut c)
+    }
+}
+
+priv fn bc_validate_hex4(bytes: [u8], mut c: ByteCursor) -> u32 fails { IniError } {
+    let val: u32 = 0u32
+    for _ in 0u64..4u64 {
+        if bc_eof(bytes, c) {
+            fail bc_err(c, .UnexpectedEof)
+        }
+        let b: u8 = bc_adv(bytes, mut c)
+        if b == '\\' {
+            if bc_eof(bytes, c) || bc_peek(bytes, c) != '\n' {
+                fail bc_err(c, .InvalidUnicodeEscape)
+            }
+            let _ = bc_adv(bytes, mut c)
+            if bc_eof(bytes, c) {
+                fail bc_err(c, .UnexpectedEof)
+            }
+            let b2: u8 = bc_adv(bytes, mut c)
+            let d2: u8 = hex_digit_val(b2)
+            if d2 == 255u8 {
+                fail bc_err(c, .InvalidUnicodeEscape)
+            }
+            val = (val << 4u32) | d2.to_u32()
+        } else {
+            let d: u8 = hex_digit_val(b)
+            if d == 255u8 {
+                fail bc_err(c, .InvalidUnicodeEscape)
+            }
+            val = (val << 4u32) | d.to_u32()
+        }
+    }
+    val
+}
+
+priv fn bc_validate_escape(bytes: [u8], mut c: ByteCursor) fails { IniError } {
+    if bc_eof(bytes, c) {
+        return
+    }
+    let start: ByteCursor = c
+    let b: u8 = bc_adv(bytes, mut c)
+    if b == 'x' {
+        let cp: u32 = bc_validate_hex4(bytes, mut c)?
+        if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+            fail bc_err(start, .InvalidCodePoint)
+        }
+    } else if b == 'u' {
+        if !bc_eof(bytes, c) && bc_peek(bytes, c) == '{' {
+            let _ = bc_adv(bytes, mut c)
+            let cp: u32 = 0u32
+            let digits: u64 = 0u64
+            while !bc_eof(bytes, c) && bc_peek(bytes, c) != '}' {
+                let d: u8 = hex_digit_val(bc_adv(bytes, mut c))
+                if d == 255u8 || digits >= 6u64 {
+                    fail bc_err(c, .InvalidUnicodeEscape)
+                }
+                cp = (cp << 4u32) | d.to_u32()
+                digits += 1u64
+            }
+            if digits == 0u64 || bc_eof(bytes, c) || bc_peek(bytes, c) != '}' {
+                fail bc_err(c, .InvalidUnicodeEscape)
+            }
+            let _ = bc_adv(bytes, mut c)
+            if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                fail bc_err(start, .InvalidCodePoint)
+            }
+        } else {
+            let u1: u32 = bc_validate_hex4(bytes, mut c)?
+            if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                if c.pos + 2u64 <= bytes.len() && bytes[c.pos] == '\\' && bytes[c.pos + 1u64] == 'u' {
+                    let _ = bc_adv(bytes, mut c)
+                    let _ = bc_adv(bytes, mut c)
+                    let u2: u32 = bc_validate_hex4(bytes, mut c)?
+                    if u2 < 0xdc00u32 || u2 > 0xdfffu32 {
+                        fail bc_err(start, .UnpairedSurrogate)
+                    }
+                } else {
+                    fail bc_err(start, .UnpairedSurrogate)
+                }
+            } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                fail bc_err(start, .UnpairedSurrogate)
+            }
+        }
+    }
+}
+
+priv fn bc_validate_section(bytes: [u8], mut c: ByteCursor, opt: ParseOption) fails { IniError } {
+    // Consume '['
+    let _ = bc_adv(bytes, mut c)
+    if opt.git_subsections {
+        let name_start: u64 = c.pos
+        let dot_pos: u64 = bytes.len()
+        while !bc_eof(bytes, c) {
+            let b: u8 = bc_peek(bytes, c)
+            if b == ']' || is_hws(b) || is_line_break(b) || b == '"' {
+                break
+            }
+            if b == '.' && dot_pos == bytes.len() {
+                dot_pos = c.pos
+            }
+            let _ = bc_adv(bytes, mut c)
+        }
+        let name_end: u64 = c.pos
+        if name_end == name_start {
+            fail bc_err(c, .InvalidGitSubsection)
+        }
+        bc_skip_hws(bytes, mut c)
+        if bc_eof(bytes, c) || is_line_break(bc_peek(bytes, c)) {
+            fail bc_err(c, .UnclosedSection)
+        }
+        if bc_peek(bytes, c) == ']' {
+            let _ = bc_adv(bytes, mut c)
+            if dot_pos < bytes.len() && (dot_pos == name_start || dot_pos + 1u64 >= name_end) {
+                fail bc_err(c, .InvalidGitSubsection)
+            }
+            bc_skip_hws(bytes, mut c)
+            if !bc_eof(bytes, c) && opt.is_comment_byte(bc_peek(bytes, c)) {
+                if opt.allow_inline_comments {
+                    bc_skip_comment(bytes, mut c)
+                } else {
+                    fail bc_err(c, .InlineCommentNotAllowed)
+                }
+            }
+            return
+        }
+        if bc_peek(bytes, c) != '"' {
+            fail bc_err(c, .InvalidGitSubsection)
+        }
+        let _ = bc_adv(bytes, mut c)
+        let closed: bool = false
+        while !bc_eof(bytes, c) {
+            let b: u8 = bc_peek(bytes, c)
+            if b == '"' {
+                let _ = bc_adv(bytes, mut c)
+                closed = true
+                break
+            }
+            if is_line_break(b) {
+                fail bc_err(c, .InvalidGitSubsection)
+            }
+            if b == '\\' {
+                let _ = bc_adv(bytes, mut c)
+                if bc_eof(bytes, c) || is_line_break(bc_peek(bytes, c)) {
+                    fail bc_err(c, .InvalidGitSubsection)
+                }
+                let _ = bc_adv(bytes, mut c)
+            } else {
+                let _ = bc_adv(bytes, mut c)
+            }
+        }
+        if !closed {
+            fail bc_err(c, .UnclosedQuote)
+        }
+        bc_skip_hws(bytes, mut c)
+        if bc_eof(bytes, c) || bc_peek(bytes, c) != ']' {
+            fail bc_err(c, .InvalidGitSubsection)
+        }
+        let _ = bc_adv(bytes, mut c)
+        bc_skip_hws(bytes, mut c)
+        if !bc_eof(bytes, c) && opt.is_comment_byte(bc_peek(bytes, c)) {
+            if opt.allow_inline_comments {
+                bc_skip_comment(bytes, mut c)
+            } else {
+                fail bc_err(c, .InlineCommentNotAllowed)
+            }
+        }
+        return
+    }
+    if opt.brackets_in_section_names {
+        let last_non_ws: u8 = 0u8
+        while !bc_eof(bytes, c) {
+            let b: u8 = bc_peek(bytes, c)
+            if is_line_break(b) {
+                break
+            }
+            if opt.allow_inline_comments && is_hws(b) {
+                let saved: ByteCursor = c
+                let _ = bc_adv(bytes, mut c)
+                if !bc_eof(bytes, c) && opt.is_comment_byte(bc_peek(bytes, c)) {
+                    bc_skip_comment(bytes, mut c)
+                    break
+                }
+                c = saved
+            }
+            if b == '\\' {
+                let _ = bc_adv(bytes, mut c)
+                if bc_eof(bytes, c) {
+                    last_non_ws = '\\'
+                    break
+                }
+                if opt.enabled_line_continuation && (bc_peek(bytes, c) == '\n' || (bc_peek(bytes, c) == '\r' && c.pos + 1u64 < bytes.len() && bytes[c.pos + 1u64] == '\n')) {
+                    bc_skip_eol(bytes, mut c)
+                } else if opt.enabled_escape {
+                    bc_validate_escape(bytes, mut c)?
+                    last_non_ws = 'a'
+                } else {
+                    last_non_ws = '\\'
+                }
+            } else {
+                let _ = bc_adv(bytes, mut c)
+                if !is_hws(b) {
+                    last_non_ws = b
+                }
+            }
+        }
+        if last_non_ws != ']' {
+            fail bc_err(c, .TrailingSectionChars)
+        }
+        return
+    }
+    let closed: bool = false
+    while !bc_eof(bytes, c) {
+        let b: u8 = bc_peek(bytes, c)
+        if b == ']' {
+            let _ = bc_adv(bytes, mut c)
+            closed = true
+            break
+        }
+        if b == '\\' {
+            let _ = bc_adv(bytes, mut c)
+            if bc_eof(bytes, c) {
+                break
+            }
+            if opt.enabled_line_continuation && (bc_peek(bytes, c) == '\n' || (bc_peek(bytes, c) == '\r' && c.pos + 1u64 < bytes.len() && bytes[c.pos + 1u64] == '\n')) {
+                bc_skip_eol(bytes, mut c)
+            } else if opt.enabled_escape {
+                bc_validate_escape(bytes, mut c)?
+            }
+        } else {
+            let _ = bc_adv(bytes, mut c)
+        }
+    }
+    if !closed {
+        fail bc_err(c, .UnclosedSection)
+    }
+    let after: ByteCursor = c
+    bc_skip_hws(bytes, mut c)
+    if !bc_eof(bytes, c) && opt.is_comment_byte(bc_peek(bytes, c)) {
+        if opt.allow_inline_comments {
+            bc_skip_comment(bytes, mut c)
+        } else {
+            fail bc_err(c, .InlineCommentNotAllowed)
+        }
+    } else if !bc_eof(bytes, c) && !is_line_break(bc_peek(bytes, c)) {
+        c = after
+    }
+}
+
+priv fn bc_validate_value(bytes: [u8], mut c: ByteCursor, opt: ParseOption) fails { IniError } {
+    bc_skip_hws(bytes, mut c)
+    if opt.git_subsections {
+        let in_quote: bool = false
+        while !bc_eof(bytes, c) {
+            let b: u8 = bc_peek(bytes, c)
+            if !in_quote {
+                if is_line_break(b) {
+                    break
+                }
+                if opt.allow_inline_comments && opt.is_comment_byte(b) {
+                    bc_skip_comment(bytes, mut c)
+                    break
+                }
+                if b == '"' && opt.enabled_quote {
+                    let _ = bc_adv(bytes, mut c)
+                    in_quote = true
+                    continue
+                }
+                if b == '\\' {
+                    let _ = bc_adv(bytes, mut c)
+                    if bc_eof(bytes, c) { break }
+                    if opt.enabled_line_continuation && (bc_peek(bytes, c) == '\n' || (bc_peek(bytes, c) == '\r' && c.pos + 1u64 < bytes.len() && bytes[c.pos + 1u64] == '\n')) {
+                        bc_skip_eol(bytes, mut c)
+                    } else if opt.enabled_escape {
+                        bc_validate_escape(bytes, mut c)?
+                    }
+                    continue
+                }
+                let _ = bc_adv(bytes, mut c)
+            } else {
+                if b == '"' {
+                    let _ = bc_adv(bytes, mut c)
+                    in_quote = false
+                    continue
+                }
+                if is_line_break(b) {
+                    fail bc_err(c, .UnclosedQuote)
+                }
+                if b == '\\' {
+                    let _ = bc_adv(bytes, mut c)
+                    if bc_eof(bytes, c) {
+                        fail bc_err(c, .UnclosedQuote)
+                    }
+                    if opt.enabled_line_continuation && (bc_peek(bytes, c) == '\n' || (bc_peek(bytes, c) == '\r' && c.pos + 1u64 < bytes.len() && bytes[c.pos + 1u64] == '\n')) {
+                        bc_skip_eol(bytes, mut c)
+                    } else if opt.enabled_escape {
+                        bc_validate_escape(bytes, mut c)?
+                    }
+                    continue
+                }
+                let _ = bc_adv(bytes, mut c)
+            }
+        }
+        if in_quote {
+            fail bc_err(c, .UnclosedQuote)
+        }
+        return
+    }
+
+    while !bc_eof(bytes, c) {
+        let b: u8 = bc_peek(bytes, c)
+        if opt.enabled_quote && (b == '"' || b == '\'') {
+            let q: u8 = bc_adv(bytes, mut c)
+            let closed: bool = false
+            while !bc_eof(bytes, c) {
+                let qb: u8 = bc_peek(bytes, c)
+                if qb == q {
+                    let _ = bc_adv(bytes, mut c)
+                    closed = true
+                    break
+                }
+                if qb == '\\' {
+                    let _ = bc_adv(bytes, mut c)
+                    if bc_eof(bytes, c) {
+                        fail bc_err(c, .UnclosedQuote)
+                    }
+                    if opt.enabled_line_continuation && (bc_peek(bytes, c) == '\n' || (bc_peek(bytes, c) == '\r' && c.pos + 1u64 < bytes.len() && bytes[c.pos + 1u64] == '\n')) {
+                        bc_skip_eol(bytes, mut c)
+                    } else if opt.enabled_escape {
+                        bc_validate_escape(bytes, mut c)?
+                    }
+                } else {
+                    let _ = bc_adv(bytes, mut c)
+                }
+            }
+            if !closed {
+                fail bc_err(c, .UnclosedQuote)
+            }
+            continue
+        }
+        let in_cont: bool = false
+        while !bc_eof(bytes, c) {
+            let ub: u8 = bc_peek(bytes, c)
+            if is_line_break(ub) {
+                break
+            }
+            if opt.allow_inline_comments && is_hws(ub) {
+                let _ = bc_adv(bytes, mut c)
+                if !bc_eof(bytes, c) && opt.is_comment_byte(bc_peek(bytes, c)) {
+                    bc_skip_comment(bytes, mut c)
+                    if in_cont {
+                        bc_skip_eol(bytes, mut c)
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                continue
+            }
+            if opt.allow_inline_comments && in_cont && opt.is_comment_byte(ub) {
+                bc_skip_comment(bytes, mut c)
+                bc_skip_eol(bytes, mut c)
+                continue
+            }
+            if ub == '\\' {
+                let _ = bc_adv(bytes, mut c)
+                if bc_eof(bytes, c) { break }
+                let nb: u8 = bc_peek(bytes, c)
+                if opt.enabled_line_continuation && (nb == '\n' || (nb == '\r' && c.pos + 1u64 < bytes.len() && bytes[c.pos + 1u64] == '\n')) {
+                    bc_skip_eol(bytes, mut c)
+                    in_cont = true
+                    if opt.systemd_continuation {
+                        while !bc_eof(bytes, c) {
+                            let peek_c: ByteCursor = c
+                            bc_skip_hws(bytes, mut peek_c)
+                            if !bc_eof(bytes, peek_c) && opt.is_comment_byte(bc_peek(bytes, peek_c)) {
+                                c = peek_c
+                                bc_skip_comment(bytes, mut c)
+                                bc_skip_eol(bytes, mut c)
+                                continue
+                            }
+                            break
+                        }
+                    }
+                } else if opt.enabled_escape {
+                    bc_validate_escape(bytes, mut c)?
+                } else {
+                    let _ = bc_adv(bytes, mut c)
+                }
+            } else {
+                let _ = bc_adv(bytes, mut c)
+            }
+        }
+        if !opt.enabled_indented_multiline || bc_eof(bytes, c) {
+            break
+        }
+        let look: ByteCursor = c
+        let continued: bool = false
+        while !bc_eof(bytes, look) {
+            let lb: u8 = bc_peek(bytes, look)
+            if lb == '\r' {
+                let _ = bc_adv(bytes, mut look)
+                if !bc_eof(bytes, look) && bc_peek(bytes, look) == '\n' {
+                    let _ = bc_adv(bytes, mut look)
+                } else {
+                    fail bc_err(look, .InvalidCarriageReturn)
+                }
+            } else if lb == '\n' {
+                let _ = bc_adv(bytes, mut look)
+            } else if is_hws(lb) {
+                bc_skip_hws(bytes, mut look)
+                if !bc_eof(bytes, look) && is_line_break(bc_peek(bytes, look)) {
+                    continue
+                }
+                if !bc_eof(bytes, look) {
+                    continued = true
+                }
+                break
+            } else {
+                break
+            }
+        }
+        if continued {
+            c = look
+            continue
+        } else {
+            break
+        }
+    }
+}
+
+/// Zero-allocation syntax validator and summary scanner for INI byte buffers.
+pub fn scan_stats(input: [u8], opt: ParseOption) -> IniStats fails { IniError } {
+    try {
+        std.bytes.validate_utf8(input)?
+    } catch {
+        std.Malformed { at } => fail IniError.at(1u64, at + 1u64, at, .InvalidUtf8),
+    }
+    let c: ByteCursor = bc_init(input)
+    let sections: u64 = 0u64
+    let keys: u64 = 0u64
+    let comments: u64 = 0u64
+
+    while !bc_eof(input, c) {
+        let b: u8 = bc_peek(input, c)
+        if is_line_break(b) {
+            bc_skip_eol(input, mut c)
+            continue
+        }
+        let line_start_col: u64 = c.col
+        bc_skip_hws(input, mut c)
+        if bc_eof(input, c) {
+            break
+        }
+        let nb: u8 = bc_peek(input, c)
+        if is_line_break(nb) {
+            bc_skip_eol(input, mut c)
+            continue
+        }
+        if opt.is_comment_byte(nb) {
+            if line_start_col > 1u64 && !opt.allow_inline_comments {
+                fail bc_err(c, .InlineCommentNotAllowed)
+            }
+            bc_skip_comment(input, mut c)
+            comments += 1u64
+            continue
+        }
+        if nb == '[' {
+            bc_validate_section(input, mut c, opt)?
+            sections += 1u64
+            continue
+        }
+        if opt.kv_delimiters.matches(nb) {
+            fail bc_err(c, .MissingKey)
+        }
+        let key_start: ByteCursor = c
+        let key_non_ws: bool = false
+        let has_delim: bool = false
+        while !bc_eof(input, c) {
+            let kb: u8 = bc_peek(input, c)
+            if opt.kv_delimiters.matches(kb) {
+                let _ = bc_adv(input, mut c)
+                has_delim = true
+                break
+            }
+            if opt.allow_bare_keys {
+                if is_line_break(kb) {
+                    break
+                }
+                if opt.allow_inline_comments && opt.is_comment_byte(kb) {
+                    bc_skip_comment(input, mut c)
+                    break
+                }
+            }
+            if kb == '\\' {
+                let _ = bc_adv(input, mut c)
+                if bc_eof(input, c) {
+                    key_non_ws = true
+                    break
+                }
+                let next_b: u8 = bc_peek(input, c)
+                if opt.enabled_line_continuation && (next_b == '\n' || (next_b == '\r' && c.pos + 1u64 < input.len() && input[c.pos + 1u64] == '\n')) {
+                    bc_skip_eol(input, mut c)
+                } else if opt.enabled_escape {
+                    bc_validate_escape(input, mut c)?
+                    key_non_ws = true
+                } else {
+                    key_non_ws = true
+                }
+            } else {
+                let _ = bc_adv(input, mut c)
+                if !is_hws(kb) {
+                    key_non_ws = true
+                }
+            }
+        }
+        if !has_delim && !opt.allow_bare_keys {
+            fail bc_err(c, .UnexpectedEof)
+        }
+        if !key_non_ws {
+            fail bc_err(key_start, .MissingKey)
+        }
+        if has_delim {
+            bc_validate_value(input, mut c, opt)?
+        }
+        keys += 1u64
+    }
+
+    IniStats {
+        sections,
+        keys,
+        comments,
+        lines: c.line,
+    }
+}
+
+/// Validates an INI byte buffer with default options using zero heap allocations.
+pub fn validate_ini(input: [u8]) fails { IniError } {
+    let _ = scan_stats(input, ParseOption.default())?
+}
+
+/// Validates an INI byte buffer with explicit `ParseOption` using zero heap allocations.
+pub fn validate_ini_opt(input: [u8], opt: ParseOption) fails { IniError } {
+    let _ = scan_stats(input, opt)?
+}
+
+@inline
+priv fn slice_eq(a: view str, b: view str, ci: bool) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    if ci {
+        std.text.eq_ignore_ascii_case(a, b)
+    } else {
+        a == b
+    }
+}
+
+/// Zero-allocation raw key lookup directly inside `input`, returning a borrowed `view str` slice.
+/// Strips outer matching quotes when `opt.enabled_quote` is set; returns raw value text without
+/// allocating an unescaped copy.
+pub fn get_raw_key_sub(
+    input: view str,
+    section: Option<view str>,
+    subsection: Option<view str>,
+    key: view str,
+    opt: ParseOption,
+) -> Option<view str> from { input } {
+    let n: u64 = input.len()
+    let pos: u64 = if n >= 3u64
+        && input.byte(0u64) == 0xefu8
+        && input.byte(1u64) == 0xbbu8
+        && input.byte(2u64) == 0xbfu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    let sec_match: bool = section.is_none() && subsection.is_none()
+
+    while pos < n {
+        let b: u8 = input.byte(pos)
+        if is_line_break(b) {
+            pos += 1u64
+            continue
+        }
+        while pos < n && is_hws(input.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let nb: u8 = input.byte(pos)
+        if is_line_break(nb) {
+            pos += 1u64
+            continue
+        }
+        if opt.is_comment_byte(nb) {
+            while pos < n && !is_line_break(input.byte(pos)) {
+                pos += 1u64
+            }
+            continue
+        }
+        if nb == '[' {
+            pos += 1u64
+            let hdr_start: u64 = pos
+            let hdr_end: u64 = pos
+            let found_close: bool = false
+            let in_q: bool = false
+            while pos < n {
+                let hb: u8 = input.byte(pos)
+                if opt.git_subsections && hb == '"' {
+                    in_q = !in_q
+                    pos += 1u64
+                    continue
+                }
+                if !in_q && hb == ']' {
+                    hdr_end = pos
+                    pos += 1u64
+                    found_close = true
+                    break
+                }
+                if hb == '\\' && pos + 1u64 < n {
+                    pos += 2u64
+                    continue
+                }
+                if is_line_break(hb) {
+                    break
+                }
+                pos += 1u64
+            }
+            if !found_close {
+                return .None
+            }
+            // Match section header against (section, subsection)
+            if opt.git_subsections {
+                let s_start: u64 = hdr_start
+                let s_end: u64 = s_start
+                while s_end < hdr_end && !is_hws(input.byte(s_end)) && input.byte(s_end) != '"' {
+                    s_end += 1u64
+                }
+                let q_pos: u64 = s_end
+                while q_pos < hdr_end && is_hws(input.byte(q_pos)) {
+                    q_pos += 1u64
+                }
+                if q_pos < hdr_end && input.byte(q_pos) == '"' {
+                    let sub_start: u64 = q_pos + 1u64
+                    let sub_end: u64 = hdr_end
+                    while sub_end > sub_start && is_hws(input.byte(sub_end - 1u64)) {
+                        sub_end -= 1u64
+                    }
+                    if sub_end > sub_start && input.byte(sub_end - 1u64) == '"' {
+                        sub_end -= 1u64
+                    }
+                    sec_match = match (section, subsection) {
+                        (.Some(want_s), .Some(want_sub)) =>
+                            slice_eq(input[s_start..s_end], want_s, opt.case_insensitive_sections)
+                                && slice_eq(input[sub_start..sub_end], want_sub, false),
+                        _ => false,
+                    }
+                } else {
+                    sec_match = match (section, subsection) {
+                        (.Some(want_s), .None) => slice_eq(input[s_start..s_end], want_s, opt.case_insensitive_sections),
+                        _ => false,
+                    }
+                }
+            } else {
+                let ts: u64 = hdr_start
+                let te: u64 = hdr_end
+                while ts < te && is_hws(input.byte(ts)) { ts += 1u64 }
+                while te > ts && is_hws(input.byte(te - 1u64)) { te -= 1u64 }
+                sec_match = match (section, subsection) {
+                    (.Some(want_s), .None) => slice_eq(input[ts..te], want_s, opt.case_insensitive_sections),
+                    _ => false,
+                }
+            }
+            // Skip trailing inline comment if present on header line
+            let after_h: u64 = pos
+            while pos < n && is_hws(input.byte(pos)) { pos += 1u64 }
+            if pos < n && opt.allow_inline_comments && opt.is_comment_byte(input.byte(pos)) {
+                while pos < n && !is_line_break(input.byte(pos)) { pos += 1u64 }
+            } else if pos < n && !is_line_break(input.byte(pos)) {
+                pos = after_h
+            }
+            continue
+        }
+
+        // Scan key
+        let k_start: u64 = pos
+        let k_end: u64 = pos
+        let has_delim: bool = false
+        while pos < n {
+            let kb: u8 = input.byte(pos)
+            if opt.kv_delimiters.matches(kb) {
+                k_end = pos
+                pos += 1u64
+                has_delim = true
+                break
+            }
+            if is_line_break(kb) {
+                k_end = pos
+                break
+            }
+            if opt.allow_bare_keys && opt.allow_inline_comments && opt.is_comment_byte(kb) {
+                k_end = pos
+                while pos < n && !is_line_break(input.byte(pos)) { pos += 1u64 }
+                break
+            }
+            pos += 1u64
+        }
+        while k_end > k_start && is_hws(input.byte(k_end - 1u64)) {
+            k_end -= 1u64
+        }
+        if !has_delim {
+            if opt.allow_bare_keys && sec_match && slice_eq(input[k_start..k_end], key, opt.case_insensitive_keys) {
+                return .Some("true")
+            }
+            continue
+        }
+        // Scan value slice on this line
+        while pos < n && is_hws(input.byte(pos)) {
+            pos += 1u64
+        }
+        let v_start: u64 = pos
+        let v_end: u64 = pos
+        if opt.enabled_quote && pos < n && (input.byte(pos) == '"' || input.byte(pos) == '\'') {
+            let q: u8 = input.byte(pos)
+            pos += 1u64
+            let q_start: u64 = pos
+            while pos < n {
+                let qb: u8 = input.byte(pos)
+                if qb == '\\' && pos + 1u64 < n {
+                    pos += 2u64
+                    continue
+                }
+                if qb == q {
+                    v_start = q_start
+                    v_end = pos
+                    pos += 1u64
+                    break
+                }
+                pos += 1u64
+            }
+            while pos < n && !is_line_break(input.byte(pos)) {
+                pos += 1u64
+            }
+        } else {
+            while pos < n && !is_line_break(input.byte(pos)) {
+                let vb: u8 = input.byte(pos)
+                if opt.allow_inline_comments {
+                    if opt.git_subsections && opt.is_comment_byte(vb) {
+                        v_end = pos
+                        while pos < n && !is_line_break(input.byte(pos)) { pos += 1u64 }
+                        break
+                    }
+                    if !opt.git_subsections && is_hws(vb) && pos + 1u64 < n && opt.is_comment_byte(input.byte(pos + 1u64)) {
+                        v_end = pos
+                        while pos < n && !is_line_break(input.byte(pos)) { pos += 1u64 }
+                        break
+                    }
+                }
+                pos += 1u64
+                v_end = pos
+            }
+            while v_end > v_start && is_hws(input.byte(v_end - 1u64)) {
+                v_end -= 1u64
+            }
+        }
+        if sec_match && slice_eq(input[k_start..k_end], key, opt.case_insensitive_keys) {
+            return .Some(input[v_start..v_end])
+        }
+    }
+    .None
+}
+
+/// Zero-allocation raw key lookup using default INI options.
+pub fn get_raw_key(input: view str, section: Option<view str>, key: view str) -> Option<view str> from { input } {
+    get_raw_key_sub(input, section, .None, key, ParseOption.default())
+}
+
+/// Zero-allocation raw key lookup using explicit `ParseOption`.
+pub fn get_raw_key_opt(input: view str, section: Option<view str>, key: view str, opt: ParseOption) -> Option<view str> from { input } {
+    get_raw_key_sub(input, section, .None, key, opt)
+}

@@ -1,0 +1,176 @@
+/// Property-based and fuzz tests using `std.Tape`: verifies trap-free parsing across arbitrary
+/// byte streams and lossless roundtrips for INI DOM, format-preserving CST, and Java `.properties`.
+namespace ini
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_ascii_ident(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let alphabet: view str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    let span: u64 = (max_len - min_len) + 1u64
+    let n: u64 = min_len + t.pick(span)
+    let b: std.text.Builder = std.text.Builder.with_capacity(n)
+    for _ in 0u64..n {
+        let idx: u64 = t.pick(alphabet.len())
+        let ch: u8 = alphabet.byte(idx) & 127u8
+        b.push_byte(ch)
+    }
+    b.finish()
+}
+
+priv fn draw_ini_value(mut t: std.Tape, max_len: u64) -> str {
+    // Mix ASCII letters, digits, punctuation, escapes, and non-ASCII Unicode (no leading/trailing hws)
+    let n: u64 = t.pick(max_len + 1u64)
+    let b: std.text.Builder = std.text.Builder.with_capacity(n * 2u64)
+    for i in 0u64..n {
+        let kind: u64 = t.pick(12u64)
+        if kind < 5u64 {
+            let ch: u8 = (97u64 + t.pick(26u64)).to_u8() & 127u8
+            b.push_byte(ch)
+        } else if kind == 5u64 {
+            let ch: u8 = (48u64 + t.pick(10u64)).to_u8() & 127u8
+            b.push_byte(ch)
+        } else if kind == 6u64 && i > 0u64 && i + 1u64 < n {
+            b.push_byte(' ')
+        } else if kind == 7u64 {
+            b.push_byte('\\')
+        } else if kind == 8u64 {
+            b.push_byte('\n')
+        } else if kind == 9u64 {
+            b.push_byte('\t')
+        } else if kind == 10u64 {
+            b.push_str("é")
+        } else {
+            b.push_str("😀")
+        }
+    }
+    let s: str = b.finish()
+    // Ensure value does not start with quotes or leading/trailing space so unquoted roundtrip is exact
+    if s.is_empty() {
+        "v"
+    } else {
+        s
+    }
+}
+
+priv fn draw_prop_text(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let span: u64 = (max_len - min_len) + 1u64
+    let n: u64 = min_len + t.pick(span)
+    let b: std.text.Builder = std.text.Builder.with_capacity(n * 2u64)
+    for _ in 0u64..n {
+        let kind: u64 = t.pick(14u64)
+        if kind < 4u64 {
+            let ch: u8 = (97u64 + t.pick(26u64)).to_u8() & 127u8
+            b.push_byte(ch)
+        } else if kind == 4u64 {
+            b.push_byte(' ')
+        } else if kind == 5u64 {
+            b.push_byte('=')
+        } else if kind == 6u64 {
+            b.push_byte(':')
+        } else if kind == 7u64 {
+            b.push_byte('#')
+        } else if kind == 8u64 {
+            b.push_byte('!')
+        } else if kind == 9u64 {
+            b.push_byte('\\')
+        } else if kind == 10u64 {
+            b.push_byte('\t')
+        } else if kind == 11u64 {
+            b.push_byte('\n')
+        } else if kind == 12u64 {
+            b.push_str("字")
+        } else {
+            b.push_str("🐱")
+        }
+    }
+    b.finish()
+}
+
+test "property: arbitrary bytes never trap on INI, fast-path, and Java properties parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 64u64)
+        let slice: [u8] = raw.view_of()
+
+        let r_ini: Result<Ini, IniError> = try parse_bytes(slice)
+        let r_git: Result<Ini, IniError> = try parse_bytes_opt(slice, ParseOption.git_config())
+        let r_sys: Result<Ini, IniError> = try parse_bytes_opt(slice, ParseOption.systemd())
+        let r_val: Result<(), IniError> = try validate_ini(slice)
+        let r_val_git: Result<(), IniError> = try validate_ini_opt(slice, ParseOption.git_config())
+        let r_val_sys: Result<(), IniError> = try validate_ini_opt(slice, ParseOption.systemd())
+        let r_props: Result<Properties, IniError> = try parse_properties_bytes(slice)
+
+        assert r_ini.is_ok() || r_ini.is_err()
+        assert r_git.is_ok() || r_git.is_err()
+        assert r_sys.is_ok() || r_sys.is_err()
+        assert r_val.is_ok() || r_val.is_err()
+        assert r_val_git.is_ok() || r_val_git.is_err()
+        assert r_val_sys.is_ok() || r_val_sys.is_err()
+        assert r_props.is_ok() || r_props.is_err()
+        // Validator and parser must agree on validity across all dialects
+        assert r_ini.is_ok() == r_val.is_ok()
+        assert r_git.is_ok() == r_val_git.is_ok()
+        assert r_sys.is_ok() == r_val_sys.is_ok()
+    }
+}
+
+test "property: arbitrary structured INI roundtrips format -> parse identically" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let doc: Ini = Ini.new()
+        let n_gen: u64 = t.pick(4u64)
+        for _ in 0u64..n_gen {
+            let k: str = draw_ascii_ident(mut t, 1u64, 8u64)
+            let v: str = draw_ini_value(mut t, 12u64)
+            doc.set_to(.None, k, v)
+        }
+        let n_sec: u64 = t.pick(4u64)
+        for _ in 0u64..n_sec {
+            let sec: str = draw_ascii_ident(mut t, 1u64, 8u64)
+            let n_kv: u64 = 1u64 + t.pick(4u64)
+            for _ in 0u64..n_kv {
+                let k: str = draw_ascii_ident(mut t, 1u64, 8u64)
+                let v: str = draw_ini_value(mut t, 12u64)
+                doc.set_to(.Some(sec.clone()), k, v)
+            }
+        }
+        let serialized: str = format_opt(doc, WriteOption { escape_policy: .Reserved, ..WriteOption.default() })
+        validate_ini(serialized)?
+        let reparsed: Ini = parse(serialized)?
+        assert reparsed == doc
+
+        // Format-preserving CST must roundtrip serialized output byte-for-byte
+        let cst: Document = parse_document(serialized)?
+        assert format_document(cst) == serialized
+    }
+}
+
+test "property: arbitrary Java .properties roundtrip write_properties -> parse_properties identically" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let props: Properties = Properties.new()
+        let count: u64 = t.pick(8u64)
+        for _ in 0u64..count {
+            let k: str = draw_prop_text(mut t, 1u64, 10u64)
+            let v: str = draw_prop_text(mut t, 0u64, 14u64)
+            props.insert(k, v)
+        }
+        let text_esc: str = write_properties(props)
+        let reparsed_esc: Properties = parse_properties(text_esc)?
+        assert reparsed_esc == props
+
+        let text_utf8: str = write_properties_opt(
+            props,
+            PropertiesWriteOption { escape_unicode: false, ..PropertiesWriteOption.default() },
+        )
+        let reparsed_utf8: Properties = parse_properties(text_utf8)?
+        assert reparsed_utf8 == props
+    }
+}

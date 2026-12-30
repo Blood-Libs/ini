@@ -1,0 +1,995 @@
+/// Single-pass byte-oriented INI parser supporting `rust-ini`, Git-config subsections,
+/// systemd continuations, indented multiline values, inline comments, and UTF-8 BOM stripping.
+namespace ini
+
+/// Copyable cursor tracking 0-based byte offset and 1-based line/column.
+@derive(Copy, Eq, Show)
+priv struct Cursor {
+    priv pos: u64,
+    priv line: u64,
+    priv col: u64,
+}
+
+@inline
+priv fn cursor_init(src: str) -> Cursor {
+    let pos: u64 = if src.len() >= 3u64
+        && src.byte(0u64) == 0xefu8
+        && src.byte(1u64) == 0xbbu8
+        && src.byte(2u64) == 0xbfu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    Cursor { pos, line: 1u64, col: 1u64 }
+}
+
+@inline
+priv fn cursor_at_eof(src: str, c: Cursor) -> bool {
+    c.pos >= src.len()
+}
+
+@inline
+priv fn cursor_peek(src: str, c: Cursor) -> u8 {
+    src.byte(c.pos)
+}
+
+@inline
+priv fn cursor_advance(src: str, mut c: Cursor) -> u8 {
+    let b: u8 = src.byte(c.pos)
+    c.pos += 1u64
+    if b == '\n' {
+        c.line += 1u64
+        c.col = 1u64
+    } else if (b & 0xc0u8) != 0x80u8 {
+        c.col += 1u64
+    }
+    b
+}
+
+@inline
+priv fn cursor_err(c: Cursor, kind: IniErrorKind) -> IniError {
+    IniError.at(c.line, c.col, c.pos, kind)
+}
+
+@inline
+priv fn is_hws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+@inline
+priv fn is_line_break(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+@inline
+priv fn hex_digit_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a') + 10u8
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A') + 10u8
+    } else {
+        255u8
+    }
+}
+
+priv fn trim_hws_bounds(s: str) -> (u64, u64) {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && is_hws(s.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && is_hws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+priv fn trim_hws_end(s: str) -> u64 {
+    let end: u64 = s.len()
+    while end > 0u64 && is_hws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn trim_hws_str(s: str) -> str {
+    let (start, end) = trim_hws_bounds(s)
+    if start == 0u64 && end == s.len() {
+        s.clone()
+    } else {
+        s[start..end].clone()
+    }
+}
+
+priv fn trim_hws_end_str(s: str) -> str {
+    let end: u64 = trim_hws_end(s)
+    if end == s.len() {
+        s.clone()
+    } else {
+        s[0u64..end].clone()
+    }
+}
+
+priv fn trim_line_feeds_str(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && s.byte(start) == '\n' {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && s.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    if start == 0u64 && end == n {
+        s.clone()
+    } else {
+        s[start..end].clone()
+    }
+}
+
+priv fn skip_hws(src: str, mut c: Cursor) {
+    while !cursor_at_eof(src, c) && is_hws(cursor_peek(src, c)) {
+        let _ = cursor_advance(src, mut c)
+    }
+}
+
+priv fn skip_comment_to_eol(src: str, mut c: Cursor) {
+    while !cursor_at_eof(src, c) && !is_line_break(cursor_peek(src, c)) {
+        let _ = cursor_advance(src, mut c)
+    }
+}
+
+priv fn skip_line_break(src: str, mut c: Cursor) {
+    if !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if b == '\r' {
+            let _ = cursor_advance(src, mut c)
+            if !cursor_at_eof(src, c) && cursor_peek(src, c) == '\n' {
+                let _ = cursor_advance(src, mut c)
+            }
+        } else if b == '\n' {
+            let _ = cursor_advance(src, mut c)
+        }
+    }
+}
+
+/// Reads 4 hexadecimal digits (optionally skipping `\\\n` line continuations for `rust-ini` parity).
+priv fn parse_hex4(src: str, mut c: Cursor) -> u32 fails { IniError } {
+    let val: u32 = 0u32
+    for _ in 0u64..4u64 {
+        if cursor_at_eof(src, c) {
+            fail cursor_err(c, .UnexpectedEof)
+        }
+        let b: u8 = cursor_advance(src, mut c)
+        if b == '\\' {
+            if cursor_at_eof(src, c) || cursor_peek(src, c) != '\n' {
+                fail cursor_err(c, .InvalidUnicodeEscape)
+            }
+            let _ = cursor_advance(src, mut c)
+            if cursor_at_eof(src, c) {
+                fail cursor_err(c, .UnexpectedEof)
+            }
+            let b2: u8 = cursor_advance(src, mut c)
+            let d2: u8 = hex_digit_val(b2)
+            if d2 == 255u8 {
+                fail cursor_err(c, .InvalidUnicodeEscape)
+            }
+            val = (val << 4u32) | d2.to_u32()
+        } else {
+            let d: u8 = hex_digit_val(b)
+            if d == 255u8 {
+                fail cursor_err(c, .InvalidUnicodeEscape)
+            }
+            val = (val << 4u32) | d.to_u32()
+        }
+    }
+    val
+}
+
+/// Parses an escape sequence immediately after `\` has been consumed.
+priv fn parse_escape_body(src: str, mut c: Cursor, mut out: std.text.Builder) fails { IniError } {
+    if cursor_at_eof(src, c) {
+        out.push_byte('\\')
+        return
+    }
+    let ch_pos: Cursor = c
+    let b: u8 = cursor_advance(src, mut c)
+    if b == '0' {
+        out.push_byte(0u8)
+    } else if b == 'a' {
+        out.push_byte(7u8)
+    } else if b == 'b' {
+        out.push_byte(8u8)
+    } else if b == 't' {
+        out.push_byte('\t')
+    } else if b == 'r' {
+        out.push_byte('\r')
+    } else if b == 'n' {
+        out.push_byte('\n')
+    } else if b == 'v' {
+        out.push_byte(11u8)
+    } else if b == 'f' {
+        out.push_byte(12u8)
+    } else if b == '\\' {
+        out.push_byte('\\')
+    } else if b == '"' {
+        out.push_byte('"')
+    } else if b == '\'' {
+        out.push_byte('\'')
+    } else if b == 'x' {
+        let cp: u32 = parse_hex4(src, mut c)?
+        if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+            fail cursor_err(ch_pos, .InvalidCodePoint)
+        }
+        let _ = out.push_scalar(cp)
+    } else if b == 'u' {
+        if !cursor_at_eof(src, c) && cursor_peek(src, c) == '{' {
+            let _ = cursor_advance(src, mut c)
+            let cp: u32 = 0u32
+            let digits: u64 = 0u64
+            while !cursor_at_eof(src, c) && cursor_peek(src, c) != '}' {
+                let hb: u8 = cursor_advance(src, mut c)
+                let d: u8 = hex_digit_val(hb)
+                if d == 255u8 || digits >= 6u64 {
+                    fail cursor_err(c, .InvalidUnicodeEscape)
+                }
+                cp = (cp << 4u32) | d.to_u32()
+                digits += 1u64
+            }
+            if digits == 0u64 || cursor_at_eof(src, c) || cursor_peek(src, c) != '}' {
+                fail cursor_err(c, .InvalidUnicodeEscape)
+            }
+            let _ = cursor_advance(src, mut c)
+            if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                fail cursor_err(ch_pos, .InvalidCodePoint)
+            }
+            let _ = out.push_scalar(cp)
+        } else {
+            let u1: u32 = parse_hex4(src, mut c)?
+            if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                // Expect low surrogate \uDC00..\uDFFF
+                if c.pos + 2u64 <= src.len() && src.byte(c.pos) == '\\' && src.byte(c.pos + 1u64) == 'u' {
+                    let _ = cursor_advance(src, mut c)
+                    let _ = cursor_advance(src, mut c)
+                    let u2: u32 = parse_hex4(src, mut c)?
+                    if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                        let combined: u32 = 0x10000u32 + ((u1 - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                        let _ = out.push_scalar(combined)
+                    } else {
+                        fail cursor_err(ch_pos, .UnpairedSurrogate)
+                    }
+                } else {
+                    fail cursor_err(ch_pos, .UnpairedSurrogate)
+                }
+            } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                fail cursor_err(ch_pos, .UnpairedSurrogate)
+            } else {
+                let _ = out.push_scalar(u1)
+            }
+        }
+    } else if b < 128u8 {
+        out.push_byte(b)
+    } else {
+        // Multi-byte UTF-8 scalar after backslash
+        let dec: std.text.Decoded = std.text.decode_char(src, ch_pos.pos)
+        out.push_str_range(src, ch_pos.pos, dec.len)
+        // We already advanced 1 byte; advance remaining continuation bytes
+        let rem: u64 = dec.len - 1u64
+        for _ in 0u64..rem {
+            let _ = cursor_advance(src, mut c)
+        }
+    }
+}
+
+/// Parses a Git-config section header `[section]`, `[section "subsection"]`, or legacy `[section.sub]`.
+priv fn parse_git_section_header(src: str, mut c: Cursor, opt: ParseOption) -> (str, Option<str>) fails { IniError } {
+    // Consume '['
+    let _ = cursor_advance(src, mut c)
+    let name_start: u64 = c.pos
+    let dot_pos: Option<u64> = .None
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if b == ']' || is_hws(b) || is_line_break(b) || b == '"' {
+            break
+        }
+        if b == '.' && dot_pos.is_none() {
+            dot_pos = .Some(c.pos)
+        }
+        let _ = cursor_advance(src, mut c)
+    }
+    let name_end: u64 = c.pos
+    if name_end == name_start {
+        fail cursor_err(c, .InvalidGitSubsection)
+    }
+    let raw_name: str = src[name_start..name_end].clone()
+    skip_hws(src, mut c)
+    if cursor_at_eof(src, c) || is_line_break(cursor_peek(src, c)) {
+        fail cursor_err(c, .UnclosedSection)
+    }
+    if cursor_peek(src, c) == ']' {
+        let _ = cursor_advance(src, mut c)
+        skip_hws(src, mut c)
+        if !cursor_at_eof(src, c) && opt.is_comment_byte(cursor_peek(src, c)) {
+            if opt.allow_inline_comments {
+                skip_comment_to_eol(src, mut c)
+            } else {
+                fail cursor_err(c, .InlineCommentNotAllowed)
+            }
+        }
+        // Check legacy `[section.subsection]` form (per git-config(1), legacy subsection is lowercased)
+        match dot_pos {
+            .Some(dp) => {
+                let rel: u64 = dp - name_start
+                if rel == 0u64 || rel + 1u64 >= raw_name.len() {
+                    fail cursor_err(c, .InvalidGitSubsection)
+                }
+                let sec_part: str = raw_name[0u64..rel].clone()
+                let sub_slice: str = raw_name[(rel + 1u64)..raw_name.len()].clone()
+                let sub_part: str = std.text.ascii_lower_str(sub_slice)
+                return (move sec_part, .Some(move sub_part))
+            },
+            .None => return (move raw_name, .None),
+        }
+    }
+    if cursor_peek(src, c) != '"' {
+        fail cursor_err(c, .InvalidGitSubsection)
+    }
+    // Consume opening '"'
+    let _ = cursor_advance(src, mut c)
+    let sub_buf: std.text.Builder = std.text.Builder.new()
+    let closed: bool = false
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if b == '"' {
+            let _ = cursor_advance(src, mut c)
+            closed = true
+            break
+        }
+        if is_line_break(b) {
+            fail cursor_err(c, .InvalidGitSubsection)
+        }
+        if b == '\\' {
+            let _ = cursor_advance(src, mut c)
+            if cursor_at_eof(src, c) || is_line_break(cursor_peek(src, c)) {
+                fail cursor_err(c, .InvalidGitSubsection)
+            }
+            let esc_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, esc_start)
+            sub_buf.push_str_range(src, esc_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+        } else {
+            let ch_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+            sub_buf.push_str_range(src, ch_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+        }
+    }
+    if !closed {
+        fail cursor_err(c, .UnclosedQuote)
+    }
+    skip_hws(src, mut c)
+    if cursor_at_eof(src, c) || cursor_peek(src, c) != ']' {
+        fail cursor_err(c, .InvalidGitSubsection)
+    }
+    let _ = cursor_advance(src, mut c)
+    skip_hws(src, mut c)
+    if !cursor_at_eof(src, c) && opt.is_comment_byte(cursor_peek(src, c)) {
+        if opt.allow_inline_comments {
+            skip_comment_to_eol(src, mut c)
+        } else {
+            fail cursor_err(c, .InlineCommentNotAllowed)
+        }
+    }
+    (move raw_name, .Some(sub_buf.finish()))
+}
+
+/// Parses a standard or brackets-in-section-names `[section]` header.
+priv fn parse_section_header(src: str, mut c: Cursor, opt: ParseOption) -> (str, Option<str>) fails { IniError } {
+    if opt.git_subsections {
+        return parse_git_section_header(src, mut c, opt)?
+    }
+    // Consume '['
+    let _ = cursor_advance(src, mut c)
+    let out: std.text.Builder = std.text.Builder.new()
+    if opt.brackets_in_section_names {
+        while !cursor_at_eof(src, c) {
+            let b: u8 = cursor_peek(src, c)
+            if is_line_break(b) {
+                break
+            }
+            if opt.allow_inline_comments && is_hws(b) {
+                let saved: Cursor = c
+                let _ = cursor_advance(src, mut c)
+                if !cursor_at_eof(src, c) && opt.is_comment_byte(cursor_peek(src, c)) {
+                    skip_comment_to_eol(src, mut c)
+                    break
+                }
+                c = saved
+            }
+            if b == '\\' {
+                let _ = cursor_advance(src, mut c)
+                if cursor_at_eof(src, c) {
+                    out.push_byte('\\')
+                    break
+                }
+                if opt.enabled_line_continuation && (cursor_peek(src, c) == '\n' || (cursor_peek(src, c) == '\r' && c.pos + 1u64 < src.len() && src.byte(c.pos + 1u64) == '\n')) {
+                    skip_line_break(src, mut c)
+                } else if opt.enabled_escape {
+                    parse_escape_body(src, mut c, mut out)?
+                } else {
+                    out.push_byte('\\')
+                }
+            } else {
+                let ch_start: u64 = c.pos
+                let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+                out.push_str_range(src, ch_start, dec.len)
+                for _ in 0u64..dec.len {
+                    let _ = cursor_advance(src, mut c)
+                }
+            }
+        }
+        let raw: str = out.finish()
+        let end: u64 = trim_hws_end(raw)
+        if end == 0u64 || raw.byte(end - 1u64) != ']' {
+            fail cursor_err(c, .TrailingSectionChars)
+        }
+        let inner: str = raw[0u64..(end - 1u64)].clone()
+        return (trim_hws_str(inner), .None)
+    }
+
+    // Standard `rust-ini` section parsing: read until ']'
+    let closed: bool = false
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if b == ']' {
+            let _ = cursor_advance(src, mut c)
+            closed = true
+            break
+        }
+        if b == '\\' {
+            let _ = cursor_advance(src, mut c)
+            if cursor_at_eof(src, c) {
+                out.push_byte('\\')
+                break
+            }
+            if opt.enabled_line_continuation && (cursor_peek(src, c) == '\n' || (cursor_peek(src, c) == '\r' && c.pos + 1u64 < src.len() && src.byte(c.pos + 1u64) == '\n')) {
+                skip_line_break(src, mut c)
+            } else if opt.enabled_escape {
+                parse_escape_body(src, mut c, mut out)?
+            } else {
+                out.push_byte('\\')
+            }
+        } else {
+            let ch_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+            out.push_str_range(src, ch_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+        }
+    }
+    if !closed {
+        fail cursor_err(c, .UnclosedSection)
+    }
+    // Check optional inline comment after ']'
+    let after: Cursor = c
+    skip_hws(src, mut c)
+    if !cursor_at_eof(src, c) && opt.is_comment_byte(cursor_peek(src, c)) {
+        if opt.allow_inline_comments {
+            skip_comment_to_eol(src, mut c)
+        } else {
+            fail cursor_err(c, .InlineCommentNotAllowed)
+        }
+    } else if !cursor_at_eof(src, c) && !is_line_break(cursor_peek(src, c)) {
+        // Restore so `[sec2]foo=bar` works cleanly
+        c = after
+    }
+    (trim_hws_str(out.finish()), .None)
+}
+
+/// Parses a Git-config value (supports mid-value double quoting, `#`/`;` comments outside quotes,
+/// backslash escapes `\"`/`\\`/`\n`/`\t`/`\b`, and `\<newline>` continuations).
+priv fn parse_git_value(src: str, mut c: Cursor, opt: ParseOption) -> str fails { IniError } {
+    skip_hws(src, mut c)
+    let out: std.text.Builder = std.text.Builder.new()
+    let in_quote: bool = false
+    let trailing_unquoted_ws: std.text.Builder = std.text.Builder.new()
+    let has_content: bool = false
+
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if !in_quote {
+            if is_line_break(b) {
+                break
+            }
+            if opt.allow_inline_comments && opt.is_comment_byte(b) {
+                skip_comment_to_eol(src, mut c)
+                break
+            }
+            if is_hws(b) {
+                let _ = cursor_advance(src, mut c)
+                if has_content {
+                    trailing_unquoted_ws.push_byte(b)
+                }
+                continue
+            }
+            if b == '"' && opt.enabled_quote {
+                if !trailing_unquoted_ws.is_empty() {
+                    out.push_str(trailing_unquoted_ws.to_str())
+                    trailing_unquoted_ws.clear()
+                }
+                let _ = cursor_advance(src, mut c)
+                in_quote = true
+                has_content = true
+                continue
+            }
+            if b == '\\' {
+                let _ = cursor_advance(src, mut c)
+                if cursor_at_eof(src, c) {
+                    if !trailing_unquoted_ws.is_empty() {
+                        out.push_str(trailing_unquoted_ws.to_str())
+                        trailing_unquoted_ws.clear()
+                    }
+                    out.push_byte('\\')
+                    has_content = true
+                    break
+                }
+                if opt.enabled_line_continuation && (cursor_peek(src, c) == '\n' || (cursor_peek(src, c) == '\r' && c.pos + 1u64 < src.len() && src.byte(c.pos + 1u64) == '\n')) {
+                    skip_line_break(src, mut c)
+                    continue
+                }
+                if !trailing_unquoted_ws.is_empty() {
+                    out.push_str(trailing_unquoted_ws.to_str())
+                    trailing_unquoted_ws.clear()
+                }
+                if opt.enabled_escape {
+                    parse_escape_body(src, mut c, mut out)?
+                } else {
+                    out.push_byte('\\')
+                }
+                has_content = true
+                continue
+            }
+            if !trailing_unquoted_ws.is_empty() {
+                out.push_str(trailing_unquoted_ws.to_str())
+                trailing_unquoted_ws.clear()
+            }
+            let ch_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+            out.push_str_range(src, ch_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+            has_content = true
+        } else {
+            if b == '"' {
+                let _ = cursor_advance(src, mut c)
+                in_quote = false
+                continue
+            }
+            if is_line_break(b) {
+                fail cursor_err(c, .UnclosedQuote)
+            }
+            if b == '\\' {
+                let _ = cursor_advance(src, mut c)
+                if cursor_at_eof(src, c) {
+                    fail cursor_err(c, .UnclosedQuote)
+                }
+                if opt.enabled_line_continuation && (cursor_peek(src, c) == '\n' || (cursor_peek(src, c) == '\r' && c.pos + 1u64 < src.len() && src.byte(c.pos + 1u64) == '\n')) {
+                    skip_line_break(src, mut c)
+                    continue
+                }
+                if opt.enabled_escape {
+                    parse_escape_body(src, mut c, mut out)?
+                } else {
+                    out.push_byte('\\')
+                }
+                continue
+            }
+            let ch_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+            out.push_str_range(src, ch_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+        }
+    }
+    if in_quote {
+        fail cursor_err(c, .UnclosedQuote)
+    }
+    out.finish()
+}
+
+/// Parses a quoted value segment (`"..."` or `'...'`) after the opening quote has been consumed.
+priv fn parse_quoted_segment(src: str, mut c: Cursor, quote: u8, opt: ParseOption, mut out: std.text.Builder) fails { IniError } {
+    let closed: bool = false
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if b == quote {
+            let _ = cursor_advance(src, mut c)
+            closed = true
+            break
+        }
+        if b == '\\' {
+            let _ = cursor_advance(src, mut c)
+            if cursor_at_eof(src, c) {
+                fail cursor_err(c, .UnclosedQuote)
+            }
+            if opt.enabled_line_continuation && (cursor_peek(src, c) == '\n' || (cursor_peek(src, c) == '\r' && c.pos + 1u64 < src.len() && src.byte(c.pos + 1u64) == '\n')) {
+                skip_line_break(src, mut c)
+            } else if opt.enabled_escape {
+                parse_escape_body(src, mut c, mut out)?
+            } else {
+                out.push_byte('\\')
+            }
+        } else {
+            let ch_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+            out.push_str_range(src, ch_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+        }
+    }
+    if !closed {
+        fail cursor_err(c, .UnclosedQuote)
+    }
+}
+
+/// Parses an unquoted value segment up to EOL, handling inline comments and backslash continuations.
+/// Unescaped leading (when `trim_leading`) and trailing horizontal whitespace are trimmed, while
+/// explicitly escaped whitespace (e.g. `\t`) is preserved verbatim for lossless roundtrips.
+priv fn parse_unquoted_segment(src: str, mut c: Cursor, opt: ParseOption, trim_leading: bool) -> str fails { IniError } {
+    let out: std.text.Builder = std.text.Builder.new()
+    let in_line_continuation: bool = false
+    let started: bool = !trim_leading
+    let trimmed_len: u64 = 0u64
+
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if is_line_break(b) {
+            break
+        }
+        if opt.allow_inline_comments && is_hws(b) {
+            let _ = cursor_advance(src, mut c)
+            if !cursor_at_eof(src, c) && opt.is_comment_byte(cursor_peek(src, c)) {
+                skip_comment_to_eol(src, mut c)
+                if in_line_continuation {
+                    skip_line_break(src, mut c)
+                    if started {
+                        out.push_byte(b)
+                    }
+                    continue
+                } else {
+                    break
+                }
+            }
+            if started {
+                out.push_byte(b)
+            }
+            continue
+        }
+        if opt.allow_inline_comments && in_line_continuation && opt.is_comment_byte(b) {
+            skip_comment_to_eol(src, mut c)
+            skip_line_break(src, mut c)
+            continue
+        }
+        if b == '\\' {
+            let _ = cursor_advance(src, mut c)
+            if cursor_at_eof(src, c) {
+                started = true
+                out.push_byte('\\')
+                trimmed_len = out.len()
+                break
+            }
+            let nb: u8 = cursor_peek(src, c)
+            if opt.enabled_line_continuation && (nb == '\n' || (nb == '\r' && c.pos + 1u64 < src.len() && src.byte(c.pos + 1u64) == '\n')) {
+                skip_line_break(src, mut c)
+                in_line_continuation = true
+                if opt.systemd_continuation {
+                    // Systemd: skip full-line comments between continued lines and collapse leading ws to a single space
+                    while !cursor_at_eof(src, c) {
+                        let peek_c: Cursor = c
+                        skip_hws(src, mut peek_c)
+                        if !cursor_at_eof(src, peek_c) && opt.is_comment_byte(cursor_peek(src, peek_c)) {
+                            c = peek_c
+                            skip_comment_to_eol(src, mut c)
+                            skip_line_break(src, mut c)
+                            continue
+                        }
+                        break
+                    }
+                    skip_hws(src, mut c)
+                    if !out.is_empty() && !is_hws(out.byte(out.len() - 1u64)) {
+                        out.push_byte(' ')
+                    }
+                }
+                continue
+            }
+            if opt.enabled_escape {
+                started = true
+                parse_escape_body(src, mut c, mut out)?
+                trimmed_len = out.len()
+            } else {
+                started = true
+                out.push_byte('\\')
+                let ch_start: u64 = c.pos
+                let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+                out.push_str_range(src, ch_start, dec.len)
+                for _ in 0u64..dec.len {
+                    let _ = cursor_advance(src, mut c)
+                }
+                trimmed_len = out.len()
+            }
+        } else if is_hws(b) {
+            let _ = cursor_advance(src, mut c)
+            if started {
+                out.push_byte(b)
+            }
+        } else {
+            started = true
+            let ch_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+            out.push_str_range(src, ch_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+            trimmed_len = out.len()
+        }
+    }
+    out.truncate(trimmed_len)
+    out.finish()
+}
+
+/// Parses a complete property value after the delimiter (`=` or `:`) has been consumed.
+priv fn parse_value(src: str, mut c: Cursor, opt: ParseOption) -> str fails { IniError } {
+    if opt.git_subsections {
+        return parse_git_value(src, mut c, opt)?
+    }
+    skip_hws(src, mut c)
+    let val: std.text.Builder = std.text.Builder.new()
+    let first_part: bool = true
+
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if opt.enabled_quote && (b == '"' || b == '\'') {
+            let _ = cursor_advance(src, mut c)
+            parse_quoted_segment(src, mut c, b, opt, mut val)?
+            first_part = false
+            continue
+        }
+        let seg: str = parse_unquoted_segment(src, mut c, opt, first_part)?
+        if !seg.is_empty() {
+            val.push_str(seg)
+        }
+        first_part = false
+
+        if !opt.enabled_indented_multiline {
+            break
+        }
+        // Indented multiline: check if subsequent lines (possibly across blank lines) are indented
+        if cursor_at_eof(src, c) {
+            break
+        }
+        let look: Cursor = c
+        let newlines: u64 = 0u64
+        let continued: bool = false
+        while !cursor_at_eof(src, look) {
+            let lb: u8 = cursor_peek(src, look)
+            if lb == '\r' {
+                let _ = cursor_advance(src, mut look)
+                if !cursor_at_eof(src, look) && cursor_peek(src, look) == '\n' {
+                    let _ = cursor_advance(src, mut look)
+                    newlines += 1u64
+                } else {
+                    fail cursor_err(look, .InvalidCarriageReturn)
+                }
+            } else if lb == '\n' {
+                let _ = cursor_advance(src, mut look)
+                newlines += 1u64
+            } else if is_hws(lb) {
+                skip_hws(src, mut look)
+                // If the indented line is actually blank, keep counting as a blank line
+                if !cursor_at_eof(src, look) && is_line_break(cursor_peek(src, look)) {
+                    continue
+                }
+                if !cursor_at_eof(src, look) {
+                    continued = true
+                }
+                break
+            } else {
+                break
+            }
+        }
+        if continued {
+            c = look
+            for _ in 0u64..newlines {
+                val.push_byte('\n')
+            }
+            continue
+        } else {
+            break
+        }
+    }
+
+    let raw_val: str = val.finish()
+    if opt.enabled_indented_multiline {
+        trim_line_feeds_str(raw_val)
+    } else {
+        raw_val
+    }
+}
+
+/// Parses a key up to a configured delimiter (`=`/`:`) or, when `allow_bare_keys` is set, EOL/comment.
+/// Returns `(key, has_delimiter)`.
+priv fn parse_key(src: str, mut c: Cursor, opt: ParseOption) -> (str, bool) fails { IniError } {
+    let out: std.text.Builder = std.text.Builder.new()
+    while !cursor_at_eof(src, c) {
+        let b: u8 = cursor_peek(src, c)
+        if opt.kv_delimiters.matches(b) {
+            let _ = cursor_advance(src, mut c)
+            return (out.finish(), true)
+        }
+        if opt.allow_bare_keys {
+            if is_line_break(b) {
+                return (out.finish(), false)
+            }
+            if opt.allow_inline_comments && opt.is_comment_byte(b) {
+                skip_comment_to_eol(src, mut c)
+                return (out.finish(), false)
+            }
+        }
+        if b == '\\' {
+            let _ = cursor_advance(src, mut c)
+            if cursor_at_eof(src, c) {
+                out.push_byte('\\')
+                break
+            }
+            let nb: u8 = cursor_peek(src, c)
+            if opt.enabled_line_continuation && (nb == '\n' || (nb == '\r' && c.pos + 1u64 < src.len() && src.byte(c.pos + 1u64) == '\n')) {
+                skip_line_break(src, mut c)
+            } else if opt.enabled_escape {
+                parse_escape_body(src, mut c, mut out)?
+            } else {
+                out.push_byte('\\')
+            }
+        } else {
+            let ch_start: u64 = c.pos
+            let dec: std.text.Decoded = std.text.decode_char(src, ch_start)
+            out.push_str_range(src, ch_start, dec.len)
+            for _ in 0u64..dec.len {
+                let _ = cursor_advance(src, mut c)
+            }
+        }
+    }
+    if opt.allow_bare_keys {
+        (out.finish(), false)
+    } else {
+        fail cursor_err(c, .UnexpectedEof)
+    }
+}
+
+/// Parses an INI string with explicit `ParseOption`.
+pub fn parse_opt(input: str, opt: ParseOption) -> Ini fails { IniError } {
+    let result: Ini = Ini.with_options(opt)
+    let cur_sec_idx: u64 = 0u64
+    let c: Cursor = cursor_init(input)
+
+    while !cursor_at_eof(input, c) {
+        let b: u8 = cursor_peek(input, c)
+        if is_line_break(b) {
+            skip_line_break(input, mut c)
+            continue
+        }
+        let line_start_col: u64 = c.col
+        let ws_start: u64 = c.pos
+        while !cursor_at_eof(input, c) && is_hws(cursor_peek(input, c)) {
+            let _ = cursor_advance(input, mut c)
+        }
+        let ws_end: u64 = c.pos
+        if cursor_at_eof(input, c) {
+            break
+        }
+        let nb: u8 = cursor_peek(input, c)
+        if is_line_break(nb) {
+            skip_line_break(input, mut c)
+            continue
+        }
+        if opt.is_comment_byte(nb) {
+            if line_start_col > 1u64 && !opt.allow_inline_comments {
+                fail cursor_err(c, .InlineCommentNotAllowed)
+            }
+            skip_comment_to_eol(input, mut c)
+            continue
+        }
+        if nb == '[' {
+            let (sec_name, sec_sub) = parse_section_header(input, mut c, opt)?
+            cur_sec_idx = ini_push_section(mut result, .Some(move sec_name), sec_sub)
+            continue
+        }
+        if opt.kv_delimiters.matches(nb) {
+            fail cursor_err(c, .MissingKey)
+        }
+        let key_start_cursor: Cursor = c
+        let (raw_key, has_delim) = parse_key(input, mut c, opt)?
+        let final_key: str = if opt.enabled_preserve_key_leading_whitespace && ws_end > ws_start {
+            let kb: std.text.Builder = std.text.Builder.with_capacity((ws_end - ws_start) + raw_key.len())
+            kb.push_str_range(input, ws_start, ws_end - ws_start)
+            kb.push_str(raw_key)
+            trim_hws_end_str(kb.finish())
+        } else if opt.enabled_preserve_key_leading_whitespace {
+            trim_hws_end_str(raw_key)
+        } else {
+            trim_hws_str(raw_key)
+        }
+        if final_key.is_empty() {
+            fail cursor_err(key_start_cursor, .MissingKey)
+        }
+        let val: str = if has_delim {
+            parse_value(input, mut c, opt)?
+        } else {
+            "true"
+        }
+        ini_append_at_section(mut result, cur_sec_idx, final_key, val)
+    }
+
+    result
+}
+
+/// Parses an INI string with default options (`ParseOption.default()`).
+pub fn parse(input: str) -> Ini fails { IniError } {
+    parse_opt(input, ParseOption.default())?
+}
+
+/// Parses an INI string without interpreting `\` as an escape character.
+pub fn parse_noescape(input: str) -> Ini fails { IniError } {
+    parse_opt(input, ParseOption { enabled_escape: false, ..ParseOption.default() })?
+}
+
+/// Parses an INI byte slice, validating UTF-8 first.
+pub fn parse_bytes(input: [u8]) -> Ini fails { IniError } {
+    parse_bytes_opt(input, ParseOption.default())?
+}
+
+/// Parses an INI byte slice with explicit `ParseOption`, validating UTF-8 first.
+pub fn parse_bytes_opt(input: [u8], opt: ParseOption) -> Ini fails { IniError } {
+    let text: str = try {
+        std.bytes.to_str(input)?
+    } catch {
+        std.Malformed { at } => fail IniError.at(1u64, at + 1u64, at, .InvalidUtf8),
+    }
+    parse_opt(text, opt)?
+}
+
+/// Convenience parser using `ParseOption.git_config()`.
+pub fn parse_git_config(input: str) -> Ini fails { IniError } {
+    parse_opt(input, ParseOption.git_config())?
+}
+
+/// Convenience parser using `ParseOption.systemd()`.
+pub fn parse_systemd(input: str) -> Ini fails { IniError } {
+    parse_opt(input, ParseOption.systemd())?
+}
+
+/// Loads an `Ini` from a string (`rust-ini` naming parity).
+pub fn Ini.load_from_str(input: str) -> Ini fails { IniError } {
+    parse(input)?
+}
+
+/// Loads an `Ini` from a string with explicit `ParseOption` (`rust-ini` naming parity).
+pub fn Ini.load_from_str_opt(input: str, opt: ParseOption) -> Ini fails { IniError } {
+    parse_opt(input, opt)?
+}
+
+/// Loads an `Ini` from a string without escape processing (`rust-ini` naming parity).
+pub fn Ini.load_from_str_noescape(input: str) -> Ini fails { IniError } {
+    parse_noescape(input)?
+}

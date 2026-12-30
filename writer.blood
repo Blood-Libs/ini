@@ -1,0 +1,218 @@
+/// INI serializer supporting all 8 `EscapePolicy` modes, `LineSeparator`, custom `kv_separator`,
+/// optional section/key sorting, indented multiline formatting, and Git-config subsection headers.
+namespace ini
+
+/// Escapes `s` according to `policy` (with optional indented multiline continuation) into `out`.
+pub fn escape_ini_into(s: str, policy: EscapePolicy, multiline_indent: bool, mut out: std.text.Builder) {
+    let indent_next: bool = false
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, pos)
+        let cp: u32 = dec.c
+        if indent_next {
+            out.push_byte('\t')
+            indent_next = false
+        }
+        if multiline_indent && cp == 10u32 {
+            out.push_byte('\n')
+            indent_next = true
+            pos += dec.len
+            continue
+        }
+        if !policy.should_escape(cp) {
+            out.push_str_range(s, pos, dec.len)
+            pos += dec.len
+            continue
+        }
+        if cp == 92u32 {
+            out.push_str("\\\\")
+        } else if cp == 0u32 {
+            out.push_str("\\0")
+        } else if cp == 7u32 {
+            out.push_str("\\a")
+        } else if cp == 8u32 {
+            out.push_str("\\b")
+        } else if cp == 9u32 {
+            out.push_str("\\t")
+        } else if cp == 10u32 {
+            out.push_str("\\n")
+        } else if cp == 11u32 {
+            out.push_str("\\v")
+        } else if cp == 12u32 {
+            out.push_str("\\f")
+        } else if cp == 13u32 {
+            out.push_str("\\r")
+        } else if cp == 59u32 || cp == 35u32 || cp == 61u32 || cp == 58u32 {
+            out.push_byte('\\')
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0xffffu32 {
+            out.push_str("\\x")
+            out.push_hex(cp.to_u64(), 4u64, .Lower)
+        } else if cp <= 0xfffffu32 {
+            out.push_str("\\x")
+            out.push_hex(cp.to_u64(), 5u64, .Lower)
+        } else {
+            out.push_str("\\x")
+            out.push_hex(cp.to_u64(), 6u64, .Lower)
+        }
+        pos += dec.len
+    }
+}
+
+/// Escapes `s` according to `policy` and returns the escaped string.
+pub fn escape_ini_str(s: str, policy: EscapePolicy) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(s.len())
+    escape_ini_into(s, policy, false, mut out)
+    out.finish()
+}
+
+/// Writes a Git-config subsection name inside double quotes, escaping `\` and `"`.
+priv fn write_git_subsection_quoted(sub: str, mut out: std.text.Builder) {
+    out.push_byte('"')
+    let n: u64 = sub.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sub.byte(i)
+        if b == '\\' || b == '"' {
+            if i > start {
+                out.push_str_range(sub, start, i - start)
+            }
+            out.push_byte('\\')
+            out.push_byte(b)
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if n > start {
+        out.push_str_range(sub, start, n - start)
+    }
+    out.push_byte('"')
+}
+
+/// Compares two optional section headers for `WriteOption.sort_sections` (general section always first).
+priv fn cmp_section_order(a: Section, b: Section) -> Ordering {
+    match (a.name, b.name) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Less,
+        (.Some(_), .None) => .Greater,
+        (.Some(na), .Some(nb)) => {
+            let ord_name: Ordering = std.Ord.cmp(na, nb)
+            if !(ord_name is .Equal) {
+                return ord_name
+            }
+            match (a.subsection, b.subsection) {
+                (.None, .None) => .Equal,
+                (.None, .Some(_)) => .Less,
+                (.Some(_), .None) => .Greater,
+                (.Some(sa), .Some(sb)) => std.Ord.cmp(sa, sb),
+            }
+        },
+    }
+}
+
+priv fn write_section_into(sec: Section, opt: WriteOption, mut first_written: bool, mut out: std.text.Builder) {
+    let sep: view str = opt.line_separator.as_str()
+    let has_header: bool = sec.name.is_some()
+    let has_entries: bool = !sec.props.is_empty()
+    if !has_header && !has_entries {
+        return
+    }
+    if has_entries || has_header {
+        if first_written {
+            out.push_str(sep)
+        } else {
+            first_written = true
+        }
+    }
+    if sec.name is .Some(sec_name) {
+        out.push_byte('[')
+        escape_ini_into(sec_name, opt.escape_policy, opt.indent_multiline_value, mut out)
+        if opt.git_subsections {
+            if sec.subsection is .Some(sub) {
+                out.push_byte(' ')
+                write_git_subsection_quoted(sub, mut out)
+            }
+        }
+        out.push_byte(']')
+        out.push_str(sep)
+    }
+    let props_slice: [Property] = sec.props.iter()
+    if opt.sort_keys && props_slice.len() > 1u64 {
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(props_slice.len())
+        for i in 0u64..props_slice.len() {
+            idxs.push(i)
+        }
+        idxs.sort_by { (ia: u64, ib: u64) -> Ordering =>
+            let ord: Ordering = std.Ord.cmp(props_slice[ia].key, props_slice[ib].key)
+            if ord is .Equal { std.Ord.cmp(ia, ib) } else { ord }
+        }
+        for k_idx in 0u64..idxs.len() {
+            let prop: view Property = props_slice[idxs[k_idx]]
+            escape_ini_into(prop.key, opt.escape_policy, opt.indent_multiline_value, mut out)
+            out.push_str(opt.kv_separator)
+            escape_ini_into(prop.value, opt.escape_policy, opt.indent_multiline_value, mut out)
+            out.push_str(sep)
+        }
+    } else {
+        for i in 0u64..props_slice.len() {
+            escape_ini_into(props_slice[i].key, opt.escape_policy, opt.indent_multiline_value, mut out)
+            out.push_str(opt.kv_separator)
+            escape_ini_into(props_slice[i].value, opt.escape_policy, opt.indent_multiline_value, mut out)
+            out.push_str(sep)
+        }
+    }
+}
+
+/// Serializes `ini` into `out` using `opt`.
+pub fn format_into(ini: Ini, opt: WriteOption, mut out: std.text.Builder) {
+    let secs: [Section] = ini.iter()
+    let first_written: bool = false
+    if opt.sort_sections && secs.len() > 1u64 {
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(secs.len())
+        for i in 0u64..secs.len() {
+            idxs.push(i)
+        }
+        idxs.sort_by { (ia: u64, ib: u64) -> Ordering =>
+            let ord: Ordering = cmp_section_order(secs[ia], secs[ib])
+            if ord is .Equal { std.Ord.cmp(ia, ib) } else { ord }
+        }
+        for i in 0u64..idxs.len() {
+            write_section_into(secs[idxs[i]], opt, mut first_written, mut out)
+        }
+    } else {
+        for i in 0u64..secs.len() {
+            write_section_into(secs[i], opt, mut first_written, mut out)
+        }
+    }
+}
+
+/// Serializes `ini` with explicit `WriteOption`.
+pub fn format_opt(ini: Ini, opt: WriteOption) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    format_into(ini, opt, mut out)
+    out.finish()
+}
+
+/// Serializes `ini` with default options (`EscapePolicy.Basics`, `LF`, `"="`).
+pub fn format(ini: Ini) -> str {
+    format_opt(ini, WriteOption.default())
+}
+
+/// Serializes `ini` using default options.
+pub fn Ini.to_string(ini: Ini) -> str {
+    format(ini)
+}
+
+/// Serializes `ini` with explicit `WriteOption`.
+pub fn Ini.to_string_opt(ini: Ini, opt: WriteOption) -> str {
+    format_opt(ini, opt)
+}
+
+/// Serializes `ini` with an explicit `EscapePolicy` and default separators.
+pub fn Ini.to_string_policy(ini: Ini, policy: EscapePolicy) -> str {
+    format_opt(ini, WriteOption { escape_policy: policy, ..WriteOption.default() })
+}

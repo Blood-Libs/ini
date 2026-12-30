@@ -1,0 +1,180 @@
+# ini
+
+Pure Blood (`v0.0.26`) INI parser/serializer, **format-preserving CST editor**, **Git-config subsection** handler, **zero-allocation validator/extractor**, and **Java `.properties`** codec, modeled on [`zonyitoo/rust-ini`](https://github.com/zonyitoo/rust-ini) and extended with multi-dialect support.
+
+- **100% pure Blood:** `caps: []`, `deps: []`, `0 unsafe`, zero FFI — runs identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+- **Multi-dialect presets:** `ParseOption.default()` / `ParseOption.rust_ini()`, `ParseOption.git_config()`, and `ParseOption.systemd()` plus granular flags (`enabled_quote`, `enabled_escape`, `enabled_indented_multiline`, `enabled_line_continuation`, `enabled_preserve_key_leading_whitespace`, `allow_inline_comments`, `comment_chars`, `kv_delimiters`, `case_insensitive_keys`, `case_insensitive_sections`, `git_subsections`, `brackets_in_section_names`, `allow_bare_keys`).
+- **Performance-first:**
+  - Zero-allocation fast paths (`validate_ini`, `validate_ini_opt`, `scan_stats`, `get_raw_key`, `get_raw_key_opt`, `get_raw_key_sub`) proven under `@budget(max_heap_allocs: 0)`.
+  - Lazy HashDoS-safe `std.SecureMap` indexing in `Properties`: small sections (`<= 8` keys) allocate zero hash tables, while large sections automatically promote to O(1) SipHash lookup.
+- **Format-preserving CST (`Document`):** byte-for-byte lossless roundtrips and surgical key/section edits that preserve comments, blank lines, indentation, ` = ` / `:` delimiter styles, quote styles, inline comments, UTF-8 BOM, and `\r\n` / `\n` line endings.
+- **Java `.properties` (`java.util.Properties.load` / `store`):** `=`, `:`, and whitespace delimiters, `#` / `!` comments, backslash line continuations stripping leading whitespace, `\t`/`\n`/`\r`/`\f`, and `\uXXXX` including UTF-16 surrogate pairs.
+- **Ergonomic typed getters & JSON export:** `get_bool` (`true/false/yes/no/on/off/1/0`), `get_i64`, `get_u64`, `get_f64`, and `to_json` / `to_json_pretty` / `to_json_value`.
+
+## Install
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ini@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+## Quick Start
+
+### Standard INI (`rust-ini` compatible)
+
+```blood
+let src: str = """
+; Application config
+root = ok
+
+[server]
+host = 127.0.0.1
+port = 8080
+debug = yes
+tag = web
+tag = api
+"""
+
+let cfg: ini.Ini = ini.parse(src)?
+assert cfg.get_from(.None, "root") == .Some("ok")
+assert cfg.get_from(.Some("server"), "host") == .Some("127.0.0.1")
+assert cfg.get_i64(.Some("server"), "port")? == .Some(8080i64)
+assert cfg.get_bool(.Some("server"), "debug")? == .Some(true)
+assert cfg.get_all_from(.Some("server"), "tag") == ["web", "api"]
+
+// Serialize with sorted sections/keys and custom separator
+let formatted: str = ini.format_opt(
+    cfg,
+    ini.WriteOption {
+        kv_separator: " = ",
+        sort_sections: true,
+        sort_keys: true,
+        ..ini.WriteOption.default()
+    },
+)
+
+// Export directly to JSON (duplicate keys become arrays)
+let json_str: str = ini.to_json(cfg)
+```
+
+### Format-Preserving CST Editing (`Document`)
+
+```blood
+let raw: str = "# Service config\n[server]\n  port = 8080  # HTTP port\n  title = \"Old\"\n"
+let opt: ini.ParseOption = ini.ParseOption { allow_inline_comments: true, ..ini.ParseOption.default() }
+
+let doc: ini.Document = ini.parse_document_opt(raw, opt)?
+assert ini.format_document(doc) == raw // exact byte-for-byte roundtrip
+
+doc.set(.Some("server"), "port", "9090")
+doc.set(.Some("server"), "title", "New")
+// Comments, indentation, ` = ` spacing, quotes, and `# HTTP port` remain intact:
+// "# Service config\n[server]\n  port = 9090  # HTTP port\n  title = \"New\"\n"
+let updated: str = ini.format_document(doc)
+```
+
+### Git-Config Subsections & Systemd Units
+
+```blood
+let git_cfg: ini.Ini = ini.parse_git_config("""
+[Core]
+	bare
+[remote "origin"]
+	url = https://github.com/Blood-Libs/ini.git
+[branch "feat/a\"b"]
+	remote = origin
+""")?
+
+// Section & key lookup are case-insensitive; subsection lookup is case-sensitive
+assert git_cfg.get_bool(.Some("core"), "bare")? == .Some(true)
+assert git_cfg.get_from_sub(.Some("REMOTE"), .Some("origin"), "URL")
+    == .Some("https://github.com/Blood-Libs/ini.git")
+assert git_cfg.get_from_sub(.Some("branch"), .Some("feat/a\"b"), "remote")
+    == .Some("origin")
+
+let unit: ini.Ini = ini.parse_systemd("""
+[Service]
+ExecStart=/usr/bin/app \
+  --port 8080 \
+  # comment inside continuation
+  --workers 4
+""")?
+assert unit.get_from(.Some("Service"), "ExecStart")
+    == .Some("/usr/bin/app --port 8080 --workers 4")
+```
+
+### Zero-Allocation Fast Paths
+
+```blood
+// Verified with @budget(max_heap_allocs: 0)
+let buf: view str = "[server]\nhost = 127.0.0.1\nport = \"8080\"\n"
+ini.validate_ini(buf)?
+let host: Option<view str> = ini.get_raw_key(buf, .Some("server"), "host")
+assert host == .Some("127.0.0.1")
+```
+
+### Java `.properties`
+
+```blood
+let props: ini.Properties = ini.parse_properties("""
+# Java Properties
+app.name : Blood INI
+app.list = one, \
+           two, \
+           three
+greeting = caf\u00e9 \uD83D\uDE00
+""")?
+
+assert props.get("app.name") == .Some("Blood INI")
+assert props.get("app.list") == .Some("one, two, three")
+assert props.get("greeting") == .Some("café 😀")
+
+let canonical: str = ini.write_properties(props)
+assert ini.parse_properties(canonical)? == props
+```
+
+## API Overview
+
+| Module | Key Types & Functions |
+|---|---|
+| `error.blood` | `IniErrorKind`, `IniError { line, col, byte_offset, kind, detail }`, `IniError.{new, at, value_error, format}` |
+| `options.blood` | `EscapePolicy`, `LineSeparator`, `KvDelimiters`, `ParseOption.{default, rust_ini, git_config, systemd}`, `WriteOption`, `PropertiesWriteOption` |
+| `ini.blood` | `Property`, `Properties` (ordered multimap + lazy `std.SecureMap`), `Section`, `Ini.{new, with_options, len, sections_len, iter, general_section, section, section_sub, section_all, sections, subsections, get_from, get_from_or, get_all_from, get_last_from, get_from_sub, get_all_from_sub, set_to, set_to_sub, append_to, append_to_sub, delete_from, delete_section, delete_subsection}` |
+| `parser.blood` | `parse`, `parse_opt`, `parse_noescape`, `parse_bytes`, `parse_bytes_opt`, `parse_git_config`, `parse_systemd`, `Ini.{load_from_str, load_from_str_opt, load_from_str_noescape}` |
+| `writer.blood` | `escape_ini_into`, `escape_ini_str`, `format`, `format_opt`, `format_into`, `Ini.{to_string, to_string_opt, to_string_policy}` |
+| `document.blood` | `QuoteStyle`, `CstNode`, `Document`, `parse_document`, `parse_document_opt`, `format_document`, `format_document_into`, `Document.{get, get_sub, get_all, set, set_sub, append, remove, remove_section, add_comment, to_ini}` |
+| `fast.blood` | `IniStats`, `validate_ini`, `validate_ini_opt`, `scan_stats`, `get_raw_key`, `get_raw_key_opt`, `get_raw_key_sub` |
+| `properties.blood` | `parse_properties`, `parse_properties_all`, `parse_properties_bytes`, `write_properties`, `write_properties_opt`, `write_properties_into` |
+| `typed.blood` | `parse_ini_bool`, `parse_ini_i64`, `parse_ini_u64`, `parse_ini_f64`, `{Properties, Ini}.{get_bool, get_bool_or, get_i64, get_i64_or, get_u64, get_f64, get_f64_or, to_json_value, to_json, to_json_pretty}`, `to_json`, `to_json_pretty` |
+
+## Parity & Coverage Matrix
+
+| Feature Area | `zonyitoo/rust-ini` | `Blood-Libs/ini` `v0.1.0` | Notes |
+|---|---|---|---|
+| General section (`None`) & named `[section]` | Yes | Yes | Empty general section present by default |
+| Duplicate sections & multi-value keys | Yes | Yes | Preserves insertion order (`section_all`, `get_all_from`) |
+| Single/double quotes & partial quoting | Yes | Yes | Plus `enabled_quote: false` raw mode |
+| Escapes (`\0 \a \b \t \r \n \v \f \\ \xNNNN`) | Yes | Yes | Also adds `\uXXXX` (UTF-16 surrogate pairs) & `\u{...}` |
+| All 8 `EscapePolicy` modes | Yes | Yes | `Nothing` through `Everything` |
+| Indented multiline values & AWS key indentation | Yes | Yes | `enabled_indented_multiline`, `enabled_preserve_key_leading_whitespace` |
+| Brackets in section names (`[[*]]`, `[a[b]c]`) | Cargo feature | Runtime option | `brackets_in_section_names: true` |
+| Inline comments (`;`, `#`, custom chars) | Cargo feature | Runtime option | `allow_inline_comments`, `comment_chars` |
+| Case-insensitive sections & keys | Cargo feature | Runtime option | `case_insensitive_keys`, `case_insensitive_sections` |
+| UTF-8 BOM stripping & CRLF/CR/LF | Yes | Yes | Verified on both `str` and `[u8]` |
+| Git-config subsections `[section "sub"]` | No | Yes | Full `ParseOption.git_config()`, escapes, bare keys, legacy `[sec.sub]` |
+| Systemd unit continuations | No | Yes | `ParseOption.systemd()` with embedded continuation comments |
+| Format-preserving CST (`Document`) | No | Yes | Byte-for-byte lossless roundtrip & comment-preserving edits |
+| Zero-alloc `validate_ini` / `get_raw_key` | No | Yes | Proven with `@budget(max_heap_allocs: 0)` |
+| Java `.properties` (`load` / `store`) | No | Yes | Delimiters `=`, `:`, whitespace; `#`/`!`; continuations; `\uXXXX` surrogates |
+| Typed getters (`get_bool`, `get_i64`, `get_f64`) & JSON | No | Yes | `to_json`, `to_json_pretty`, `to_json_value` |
+| Direct file I/O (`load_from_file`, `write_to_file`) | Yes | Intentionally omitted | Core is `caps: []` & `wasm32`-safe; read/write files with `std.sys.Fs` and pass text/bytes |
+
+## Limitations & Scope Notes
+
+- **Pure core (`caps: []`):** File I/O wrappers (`load_from_file` / `write_to_file`) are intentionally omitted so the package requires zero host capabilities and runs on freestanding `wasm32-unknown-unknown`. Pass file contents from `std.sys.Fs.read_text` to `ini.parse` / `ini.parse_document` / `ini.parse_properties`.
+- **Raw fast-path `get_raw_key`:** By design, `get_raw_key` returns a zero-allocation `view str` directly into the input buffer without unescaping escape sequences or stitching multi-line continuations. Use `parse` or `parse_document` when unescaped/multiline decoded values are needed.
+- **Java `.properties` encoding:** `parse_properties` / `parse_properties_bytes` operate on UTF-8 input (matching Java 9+ `.properties` UTF-8 support); legacy ISO-8859-1 byte files with raw high bytes should be transcoded to UTF-8 first (ASCII + `\uXXXX` files work directly).
+
+## Credits & License
+
+Licensed under the **MIT License** — see [`LICENSE`](./LICENSE) and [`NOTICE.md`](./NOTICE.md).
+Inspired by [`zonyitoo/rust-ini`](https://github.com/zonyitoo/rust-ini) (Copyright (c) 2014 Y. T. CHUNG, MIT).

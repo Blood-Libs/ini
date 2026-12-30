@@ -1,0 +1,308 @@
+/// Dialect presets and parsing/serialization options for INI and Java `.properties`.
+namespace ini
+
+/// Escaping policy used when serializing INI keys, values, and section names.
+/// Mirrors all eight policies of `zonyitoo/rust-ini`.
+@derive(Copy, Eq, Show)
+pub enum EscapePolicy {
+    /// Escape nothing (raw output).
+    Nothing,
+    /// Escape backslashes and ASCII control characters (`U+0000..=U+001F`, `U+007F`).
+    Basics,
+    /// `Basics` plus non-ASCII BMP characters (`U+0080..=U+FFFF`).
+    BasicsUnicode,
+    /// `Basics` plus all non-ASCII characters including supplementary planes (`U+0080..=U+10FFFF`).
+    BasicsUnicodeExtended,
+    /// `Basics` plus reserved INI delimiters and comment markers (`;`, `#`, `=`, `:`).
+    Reserved,
+    /// `Reserved` plus non-ASCII BMP characters (`U+0080..=U+FFFF`).
+    ReservedUnicode,
+    /// `Reserved` plus all non-ASCII characters (`U+0080..=U+10FFFF`).
+    ReservedUnicodeExtended,
+    /// Escape every character handled by any INI policy (equivalent to `ReservedUnicodeExtended`).
+    Everything,
+}
+
+impl std.Default for EscapePolicy {
+    fn default() -> Self {
+        .Basics
+    }
+}
+
+priv fn policy_escape_basics(p: EscapePolicy) -> bool {
+    !(p is .Nothing)
+}
+
+priv fn policy_escape_reserved(p: EscapePolicy) -> bool {
+    p is .Reserved | .ReservedUnicode | .ReservedUnicodeExtended | .Everything
+}
+
+priv fn policy_escape_unicode(p: EscapePolicy) -> bool {
+    p is .BasicsUnicode | .BasicsUnicodeExtended | .ReservedUnicode | .ReservedUnicodeExtended | .Everything
+}
+
+priv fn policy_escape_unicode_extended(p: EscapePolicy) -> bool {
+    p is .BasicsUnicodeExtended | .ReservedUnicodeExtended | .Everything
+}
+
+/// Returns `true` if Unicode scalar `cp` must be escaped under `p`.
+pub fn EscapePolicy.should_escape(p: EscapePolicy, cp: u32) -> bool {
+    if cp == 92u32 || cp <= 0x1fu32 || cp == 0x7fu32 {
+        policy_escape_basics(p)
+    } else if cp == 59u32 || cp == 35u32 || cp == 61u32 || cp == 58u32 {
+        policy_escape_reserved(p)
+    } else if cp >= 0x80u32 && cp <= 0xffffu32 {
+        policy_escape_unicode(p)
+    } else if cp >= 0x10000u32 && cp <= 0x10ffffu32 {
+        policy_escape_unicode_extended(p)
+    } else {
+        false
+    }
+}
+
+/// Line ending style for INI and `.properties` serialization.
+@derive(Copy, Eq, Show)
+pub enum LineSeparator {
+    /// Portable Unix LF (`"\n"`).
+    LF,
+    /// Windows CRLF (`"\r\n"`).
+    CRLF,
+    /// Portable system default (`"\n"` on all targets including `wasm32`).
+    SystemDefault,
+    /// Alias matching `rust-ini`'s `LineSeparator::CR` (emits `"\n"`).
+    CR,
+}
+
+impl std.Default for LineSeparator {
+    fn default() -> Self {
+        .LF
+    }
+}
+
+/// Returns the static string representation of the line separator.
+pub fn LineSeparator.as_str(sep: LineSeparator) -> view str {
+    match sep {
+        .LF => "\n",
+        .CRLF => "\r\n",
+        .SystemDefault => "\n",
+        .CR => "\n",
+    }
+}
+
+/// Allowed key-value separator bytes in an INI file.
+@derive(Copy, Eq, Show)
+pub enum KvDelimiters {
+    /// Only `'='` separates keys and values (Git-config, systemd).
+    EqualsOnly,
+    /// Both `'='` and `':'` separate keys and values (`rust-ini` default).
+    EqualsAndColon,
+    /// Only `':'` separates keys and values.
+    ColonOnly,
+}
+
+impl std.Default for KvDelimiters {
+    fn default() -> Self {
+        .EqualsAndColon
+    }
+}
+
+/// Returns `true` if `b` is an active key-value delimiter under `d`.
+@inline
+pub fn KvDelimiters.matches(d: KvDelimiters, b: u8) -> bool {
+    match d {
+        .EqualsOnly => b == '=',
+        .EqualsAndColon => b == '=' || b == ':',
+        .ColonOnly => b == ':',
+    }
+}
+
+@inline
+priv fn default_comment_chars() -> (u8, u8) {
+    (';', '#')
+}
+
+/// Configuration controlling INI dialect and parser behavior.
+@derive(Copy, Eq, Show)
+pub struct ParseOption {
+    /// Allow single (`'...'`) and double (`"..."`) quoted values.
+    pub enabled_quote: bool = true,
+    /// Interpret backslash `\` escape sequences (`\n`, `\t`, `\xNNNN`, `\uXXXX`, etc.).
+    pub enabled_escape: bool = true,
+    /// Allow multi-line values continued by indented lines (Python `configparser` / `rust-ini`).
+    pub enabled_indented_multiline: bool = false,
+    /// Allow backslash `\` at end of line to continue the value onto the next line.
+    pub enabled_line_continuation: bool = true,
+    /// Preserve leading spaces/tabs in key names (AWS CLI config style).
+    pub enabled_preserve_key_leading_whitespace: bool = false,
+    /// Allow inline comments on section headers and values.
+    pub allow_inline_comments: bool = false,
+    /// Two comment-start ASCII bytes (default `(';', '#')`). Set both to the same byte for single marker.
+    pub comment_chars: (u8, u8) = default_comment_chars(),
+    /// Allowed key-value delimiters (`'='`, `':'`, or both).
+    pub kv_delimiters: KvDelimiters = .EqualsAndColon,
+    /// Fold ASCII case when looking up property keys.
+    pub case_insensitive_keys: bool = false,
+    /// Fold ASCII case when looking up section names (Git subsections always preserve case).
+    pub case_insensitive_sections: bool = false,
+    /// Parse Git-config subsection headers `[section "subsection"]` and legacy `[section.sub]`.
+    pub git_subsections: bool = false,
+    /// Allow literal `[` and `]` inside section names (reads to EOL and strips final `]`).
+    pub brackets_in_section_names: bool = false,
+    /// Allow bare keys without `=` (treated as `"true"`, per `git-config(1)`).
+    pub allow_bare_keys: bool = false,
+    /// Systemd continuation mode: `\<newline>` joins lines with a single space and skips comment lines mid-continuation.
+    pub systemd_continuation: bool = false,
+}
+
+impl std.Default for ParseOption {
+    fn default() -> Self {
+        ParseOption.default()
+    }
+}
+
+/// Default INI options (exact `rust-ini` default compatibility).
+pub fn ParseOption.default() -> ParseOption {
+    ParseOption {
+        enabled_quote: true,
+        enabled_escape: true,
+        enabled_indented_multiline: false,
+        enabled_line_continuation: true,
+        enabled_preserve_key_leading_whitespace: false,
+        allow_inline_comments: false,
+        comment_chars: (';', '#'),
+        kv_delimiters: .EqualsAndColon,
+        case_insensitive_keys: false,
+        case_insensitive_sections: false,
+        git_subsections: false,
+        brackets_in_section_names: false,
+        allow_bare_keys: false,
+        systemd_continuation: false,
+    }
+}
+
+/// Preset matching `zonyitoo/rust-ini` default behavior.
+pub fn ParseOption.rust_ini() -> ParseOption {
+    ParseOption.default()
+}
+
+/// Preset matching `git-config(1)`:
+/// - `[section "subsection"]` (section case-insensitive, subsection case-sensitive, `\"`/`\\` escapes)
+/// - case-insensitive keys, `=` delimiter only, inline `#`/`;` comments outside quotes,
+/// - `\` line continuation, bare boolean keys (`bare` => `"true"`).
+pub fn ParseOption.git_config() -> ParseOption {
+    ParseOption {
+        enabled_quote: true,
+        enabled_escape: true,
+        enabled_indented_multiline: false,
+        enabled_line_continuation: true,
+        enabled_preserve_key_leading_whitespace: false,
+        allow_inline_comments: true,
+        comment_chars: (';', '#'),
+        kv_delimiters: .EqualsOnly,
+        case_insensitive_keys: true,
+        case_insensitive_sections: true,
+        git_subsections: true,
+        brackets_in_section_names: false,
+        allow_bare_keys: true,
+        systemd_continuation: false,
+    }
+}
+
+/// Preset matching `systemd.syntax(7)` unit files (`.service`, `.socket`, `.timer`):
+/// - `=` delimiter only, raw quotes/backslashes preserved, `\` multi-line continuations
+///   (joining with space and skipping `#`/`;` comment lines inside continuations),
+/// - no inline comments.
+pub fn ParseOption.systemd() -> ParseOption {
+    ParseOption {
+        enabled_quote: false,
+        enabled_escape: false,
+        enabled_indented_multiline: false,
+        enabled_line_continuation: true,
+        enabled_preserve_key_leading_whitespace: false,
+        allow_inline_comments: false,
+        comment_chars: (';', '#'),
+        kv_delimiters: .EqualsOnly,
+        case_insensitive_keys: false,
+        case_insensitive_sections: false,
+        git_subsections: false,
+        brackets_in_section_names: false,
+        allow_bare_keys: false,
+        systemd_continuation: true,
+    }
+}
+
+/// Returns `true` if `b` matches either configured comment marker.
+@inline
+pub fn ParseOption.is_comment_byte(opt: ParseOption, b: u8) -> bool {
+    b == opt.comment_chars.0 || b == opt.comment_chars.1
+}
+
+/// Options controlling INI serialization via `format_opt` / `Ini.to_string_opt`.
+@derive(Eq, Show)
+pub struct WriteOption {
+    /// Character escaping policy.
+    pub escape_policy: EscapePolicy = .Basics,
+    /// Line ending separator (`"\n"` or `"\r\n"`).
+    pub line_separator: LineSeparator = .LF,
+    /// String emitted between key and value (default `"="`, e.g. `" = "`).
+    pub kv_separator: str = "=",
+    /// Emit named sections sorted lexicographically (general section always stays first).
+    pub sort_sections: bool = false,
+    /// Emit keys within each section sorted lexicographically.
+    pub sort_keys: bool = false,
+    /// Emit embedded newlines in values as indented continuation lines (`\n\t...`).
+    pub indent_multiline_value: bool = false,
+    /// Quote/escape Git subsections as `[section "subsection"]` (always active when subsection is `.Some`).
+    pub git_subsections: bool = true,
+}
+
+impl std.Default for WriteOption {
+    fn default() -> Self {
+        WriteOption.default()
+    }
+}
+
+/// Default INI writer options (`EscapePolicy.Basics`, `LF`, `"="`).
+pub fn WriteOption.default() -> WriteOption {
+    WriteOption {
+        escape_policy: .Basics,
+        line_separator: .LF,
+        kv_separator: "=",
+        sort_sections: false,
+        sort_keys: false,
+        indent_multiline_value: false,
+        git_subsections: true,
+    }
+}
+
+/// Options controlling Java `.properties` serialization (`write_properties_opt`).
+@derive(Eq, Show)
+pub struct PropertiesWriteOption {
+    /// Escape non-ASCII characters (`> 0x7E`) as `\uXXXX` (including UTF-16 surrogate pairs for `>= U+10000`).
+    pub escape_unicode: bool = true,
+    /// Separator emitted between key and value (default `"="`).
+    pub kv_separator: str = "=",
+    /// Line ending separator (default `LF`).
+    pub line_separator: LineSeparator = .LF,
+    /// Optional `# ...` header comment written at the top of the file.
+    pub header_comment: Option<str> = .None,
+    /// Emit properties sorted lexicographically by key.
+    pub sort_keys: bool = false,
+}
+
+impl std.Default for PropertiesWriteOption {
+    fn default() -> Self {
+        PropertiesWriteOption.default()
+    }
+}
+
+/// Default Java `.properties` writer options (canonical `java.util.Properties.store` escaping).
+pub fn PropertiesWriteOption.default() -> PropertiesWriteOption {
+    PropertiesWriteOption {
+        escape_unicode: true,
+        kv_separator: "=",
+        line_separator: .LF,
+        header_comment: .None,
+        sort_keys: false,
+    }
+}

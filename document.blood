@@ -1,0 +1,984 @@
+/// Format-preserving Concrete Syntax Tree (CST) for lossless INI reading, surgical editing,
+/// and exact byte-for-byte roundtrip serialization.
+namespace ini
+
+/// Quoting style originally used on an INI entry value.
+@derive(Copy, Eq, Show)
+pub enum QuoteStyle {
+    None,
+    Double,
+    Single,
+}
+
+/// One syntax node in a format-preserving INI `Document`.
+@derive(Eq, Show)
+pub enum CstNode {
+    /// Blank or whitespace-only line preserved verbatim.
+    Blank { raw: str },
+    /// Whole-line comment preserved verbatim (including leading indentation and line ending).
+    Comment { raw: str },
+    /// Section header (`[section]` or `[section "subsection"]`).
+    SectionHeader {
+        leading_ws: str,
+        raw_header: str,
+        name: str,
+        subsection: Option<str>,
+        trailing: str,
+        line_ending: str,
+        modified: bool,
+    },
+    /// Key-value entry preserving indentation, delimiter, spacing, quote style, and inline comments.
+    Entry {
+        section: Option<str>,
+        subsection: Option<str>,
+        leading_ws: str,
+        raw_key: str,
+        key: str,
+        before_delim: str,
+        delim: str,
+        after_delim: str,
+        quote_style: QuoteStyle,
+        raw_value: str,
+        value: str,
+        trailing: str,
+        line_ending: str,
+        modified: bool,
+    },
+}
+
+/// Lossless, format-preserving INI CST document.
+/// Editing keys or sections leaves all unrelated comments, blank lines, whitespace,
+/// quoting styles, and line endings untouched.
+@derive(Eq, Show)
+pub struct Document {
+    pub has_bom: bool,
+    pub default_line_ending: str,
+    pub options: ParseOption,
+    pub nodes: Vec<CstNode>,
+}
+
+/// Creates a new empty CST document with default options.
+pub fn Document.new() -> Document {
+    Document {
+        has_bom: false,
+        default_line_ending: "\n",
+        options: ParseOption.default(),
+        nodes: Vec.new<CstNode>(),
+    }
+}
+
+priv fn consume_eol_str(src: str, mut c: Cursor) -> str {
+    if cursor_at_eof(src, c) {
+        return ""
+    }
+    let b: u8 = cursor_peek(src, c)
+    if b == '\r' {
+        let _ = cursor_advance(src, mut c)
+        if !cursor_at_eof(src, c) && cursor_peek(src, c) == '\n' {
+            let _ = cursor_advance(src, mut c)
+            return "\r\n"
+        }
+        return "\r"
+    }
+    if b == '\n' {
+        let _ = cursor_advance(src, mut c)
+        return "\n"
+    }
+    ""
+}
+
+priv fn detect_default_eol(src: str) -> str {
+    let n: u64 = src.len()
+    for i in 0u64..n {
+        let b: u8 = src.byte(i)
+        if b == '\r' {
+            if i + 1u64 < n && src.byte(i + 1u64) == '\n' {
+                return "\r\n"
+            }
+            return "\r"
+        }
+        if b == '\n' {
+            return "\n"
+        }
+    }
+    "\n"
+}
+
+/// Scans the raw value + trailing (whitespace + inline comment) + line ending for a CST entry,
+/// returning `(raw_value, decoded_value, quote_style, trailing, line_ending)`.
+priv fn parse_cst_value(
+    src: str,
+    mut c: Cursor,
+    opt: ParseOption,
+) -> (str, str, QuoteStyle, str, str) fails { IniError } {
+    let val_start: Cursor = c
+    let val_start_pos: u64 = c.pos
+
+    // Decode logical value using the canonical INI value parser to keep exact semantic parity.
+    let val_cursor: Cursor = val_start
+    let decoded: str = parse_value(src, mut val_cursor, opt)?
+
+    // Now scan the exact raw span consumed by this entry so formatting is 100% byte-lossless.
+    let qstyle: QuoteStyle = .None
+    if opt.enabled_quote && !cursor_at_eof(src, c) {
+        let first_b: u8 = cursor_peek(src, c)
+        if first_b == '"' || (first_b == '\'' && !opt.git_subsections) {
+            // Check whether the entire value (ignoring trailing ws/inline comment) is one quoted span
+            let q: u8 = first_b
+            let scan: Cursor = c
+            let _ = cursor_advance(src, mut scan)
+            let closed_at: Option<Cursor> = .None
+            while !cursor_at_eof(src, scan) {
+                let qb: u8 = cursor_peek(src, scan)
+                if qb == q {
+                    let _ = cursor_advance(src, mut scan)
+                    closed_at = .Some(scan)
+                    break
+                }
+                if qb == '\\' {
+                    let _ = cursor_advance(src, mut scan)
+                    if !cursor_at_eof(src, scan) {
+                        let _ = cursor_advance(src, mut scan)
+                    }
+                } else {
+                    let _ = cursor_advance(src, mut scan)
+                }
+            }
+            if closed_at is .Some(after_q) {
+                let trail_scan: Cursor = after_q
+                skip_hws(src, mut trail_scan)
+                let only_trailing: bool = cursor_at_eof(src, trail_scan)
+                    || is_line_break(cursor_peek(src, trail_scan))
+                    || (opt.allow_inline_comments && opt.is_comment_byte(cursor_peek(src, trail_scan)))
+                if only_trailing && !opt.enabled_indented_multiline {
+                    qstyle = if q == '"' { .Double } else { .Single }
+                    let raw_val: str = src[val_start_pos..after_q.pos].clone()
+                    let trail_start: u64 = after_q.pos
+                    c = after_q
+                    while !cursor_at_eof(src, c) && !is_line_break(cursor_peek(src, c)) {
+                        let _ = cursor_advance(src, mut c)
+                    }
+                    let trailing: str = src[trail_start..c.pos].clone()
+                    let eol: str = consume_eol_str(src, mut c)
+                    return (move raw_val, move decoded, qstyle, move trailing, move eol)
+                }
+            }
+        }
+    }
+
+    // For unquoted / partially-quoted / multiline values, split at the exact inline comment (if any)
+    // and trailing horizontal whitespace on the last line before the line ending.
+    let end_c: Cursor = val_cursor
+    // Notice: if `parse_value` consumed an inline comment including its EOL, `val_cursor` is ALREADY
+    // at the start of the next line. Walk back to isolate `raw_value`, `trailing`, and `line_ending` cleanly!
+    let span_end: u64 = end_c.pos
+    // Separate final line ending if `val_cursor` consumed one (e.g., via `skip_comment_to_eol`).
+    let eol: str = ""
+    let content_end: u64 = span_end
+    if content_end > val_start_pos && src.byte(content_end - 1u64) == '\n' {
+        if content_end >= val_start_pos + 2u64 && src.byte(content_end - 2u64) == '\r' {
+            eol = "\r\n"
+            content_end -= 2u64
+        } else {
+            eol = "\n"
+            content_end -= 1u64
+        }
+    } else if content_end > val_start_pos && src.byte(content_end - 1u64) == '\r' {
+        eol = "\r"
+        content_end -= 1u64
+    } else {
+        c = end_c
+        eol = consume_eol_str(src, mut c)
+        end_c = c
+    }
+
+    // Find start of inline comment (if `allow_inline_comments`) on the single-line case
+    let raw_end: u64 = content_end
+    let has_newline_inside: bool = for idx in val_start_pos..content_end {
+        if is_line_break(src.byte(idx)) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_newline_inside {
+        if opt.allow_inline_comments {
+            let in_dq: bool = false
+            let in_sq: bool = false
+            let i: u64 = val_start_pos
+            while i < content_end {
+                let b: u8 = src.byte(i)
+                if b == '\\' && i + 1u64 < content_end {
+                    i += 2u64
+                    continue
+                }
+                if !in_sq && b == '"' && opt.enabled_quote {
+                    in_dq = !in_dq
+                    i += 1u64
+                    continue
+                }
+                if !in_dq && !opt.git_subsections && b == '\'' && opt.enabled_quote {
+                    in_sq = !in_sq
+                    i += 1u64
+                    continue
+                }
+                if !in_dq && !in_sq && opt.is_comment_byte(b) {
+                    if opt.git_subsections || (i > val_start_pos && is_hws(src.byte(i - 1u64))) {
+                        raw_end = i
+                        break
+                    }
+                }
+                i += 1u64
+            }
+        }
+        while raw_end > val_start_pos && is_hws(src.byte(raw_end - 1u64)) {
+            raw_end -= 1u64
+        }
+    }
+
+    let raw_val: str = src[val_start_pos..raw_end].clone()
+    let trailing: str = src[raw_end..content_end].clone()
+    c = end_c
+    (move raw_val, move decoded, qstyle, move trailing, move eol)
+}
+
+/// Parses an INI string into a format-preserving CST `Document` using explicit `ParseOption`.
+pub fn parse_document_opt(input: str, opt: ParseOption) -> Document fails { IniError } {
+    let has_bom: bool = input.len() >= 3u64
+        && input.byte(0u64) == 0xefu8
+        && input.byte(1u64) == 0xbbu8
+        && input.byte(2u64) == 0xbfu8
+    let default_eol: str = detect_default_eol(input)
+    let nodes: Vec<CstNode> = Vec.new<CstNode>()
+    let cur_sec: Option<str> = .None
+    let cur_sub: Option<str> = .None
+    let c: Cursor = cursor_init(input)
+
+    while !cursor_at_eof(input, c) {
+        let line_start: u64 = c.pos
+        let line_start_col: u64 = c.col
+        let b: u8 = cursor_peek(input, c)
+        if is_line_break(b) {
+            let eol: str = consume_eol_str(input, mut c)
+            nodes.push(.Blank { raw: move eol })
+            continue
+        }
+        let ws_start: u64 = c.pos
+        skip_hws(input, mut c)
+        let ws_end: u64 = c.pos
+        if cursor_at_eof(input, c) {
+            nodes.push(.Blank { raw: input[line_start..c.pos].clone() })
+            break
+        }
+        let nb: u8 = cursor_peek(input, c)
+        if is_line_break(nb) {
+            let _ = consume_eol_str(input, mut c)
+            nodes.push(.Blank { raw: input[line_start..c.pos].clone() })
+            continue
+        }
+        if opt.is_comment_byte(nb) {
+            if line_start_col > 1u64 && !opt.allow_inline_comments {
+                fail cursor_err(c, .InlineCommentNotAllowed)
+            }
+            skip_comment_to_eol(input, mut c)
+            let _ = consume_eol_str(input, mut c)
+            nodes.push(.Comment { raw: input[line_start..c.pos].clone() })
+            continue
+        }
+        if nb == '[' {
+            let leading_ws: str = input[ws_start..ws_end].clone()
+            let hdr_start: u64 = c.pos
+            let hdr_cursor: Cursor = c
+            let (sec_name, sec_sub) = parse_section_header(input, mut hdr_cursor, opt)?
+            // Find the exact closing `]` position for `raw_header`
+            let span_end: u64 = hdr_cursor.pos
+            let eol: str = ""
+            let content_end: u64 = span_end
+            if content_end > hdr_start && input.byte(content_end - 1u64) == '\n' {
+                if content_end >= hdr_start + 2u64 && input.byte(content_end - 2u64) == '\r' {
+                    eol = "\r\n"
+                    content_end -= 2u64
+                } else {
+                    eol = "\n"
+                    content_end -= 1u64
+                }
+            } else if content_end > hdr_start && input.byte(content_end - 1u64) == '\r' {
+                eol = "\r"
+                content_end -= 1u64
+            } else if !cursor_at_eof(input, hdr_cursor) && is_line_break(cursor_peek(input, hdr_cursor)) {
+                eol = consume_eol_str(input, mut hdr_cursor)
+            }
+            // Locate the closing ']' inside hdr_start..content_end
+            let close_pos: u64 = content_end
+            if opt.brackets_in_section_names {
+                // Find last ']' before optional trailing ws / inline comment
+                let scan_end: u64 = content_end
+                if opt.allow_inline_comments {
+                    for i in hdr_start..content_end {
+                        if i > hdr_start && is_hws(input.byte(i - 1u64)) && opt.is_comment_byte(input.byte(i)) {
+                            scan_end = i
+                            break
+                        }
+                    }
+                }
+                while scan_end > hdr_start && is_hws(input.byte(scan_end - 1u64)) {
+                    scan_end -= 1u64
+                }
+                close_pos = scan_end
+            } else {
+                let in_q: bool = false
+                let i: u64 = hdr_start + 1u64
+                while i < content_end {
+                    let hb: u8 = input.byte(i)
+                    if hb == '\\' && i + 1u64 < content_end {
+                        i += 2u64
+                        continue
+                    }
+                    if opt.git_subsections && hb == '"' {
+                        in_q = !in_q
+                        i += 1u64
+                        continue
+                    }
+                    if !in_q && hb == ']' {
+                        close_pos = i + 1u64
+                        break
+                    }
+                    i += 1u64
+                }
+            }
+            let raw_header: str = input[hdr_start..close_pos].clone()
+            let trailing: str = input[close_pos..content_end].clone()
+            cur_sec = .Some(sec_name.clone())
+            cur_sub = sec_sub.clone()
+            nodes.push(.SectionHeader {
+                leading_ws: move leading_ws,
+                raw_header: move raw_header,
+                name: move sec_name,
+                subsection: move sec_sub,
+                trailing: move trailing,
+                line_ending: move eol,
+                modified: false,
+            })
+            c = hdr_cursor
+            continue
+        }
+        if opt.kv_delimiters.matches(nb) {
+            fail cursor_err(c, .MissingKey)
+        }
+
+        // Key-value entry
+        let leading_ws: str = input[ws_start..ws_end].clone()
+        let key_start_cursor: Cursor = c
+        let key_raw_start: u64 = c.pos
+        let (parsed_key, has_delim) = parse_key(input, mut c, opt)?
+        let final_key: str = if opt.enabled_preserve_key_leading_whitespace && ws_end > ws_start {
+            let kb: std.text.Builder = std.text.Builder.with_capacity((ws_end - ws_start) + parsed_key.len())
+            kb.push_str_range(input, ws_start, ws_end - ws_start)
+            kb.push_str(parsed_key)
+            trim_hws_end_str(kb.finish())
+        } else if opt.enabled_preserve_key_leading_whitespace {
+            trim_hws_end_str(parsed_key)
+        } else {
+            trim_hws_str(parsed_key)
+        }
+        if final_key.is_empty() {
+            fail cursor_err(key_start_cursor, .MissingKey)
+        }
+
+        if !has_delim {
+            // Bare key (git-config)
+            let span_end: u64 = c.pos
+            let eol: str = ""
+            let content_end: u64 = span_end
+            if content_end > key_raw_start && input.byte(content_end - 1u64) == '\n' {
+                if content_end >= key_raw_start + 2u64 && input.byte(content_end - 2u64) == '\r' {
+                    eol = "\r\n"
+                    content_end -= 2u64
+                } else {
+                    eol = "\n"
+                    content_end -= 1u64
+                }
+            } else if content_end > key_raw_start && input.byte(content_end - 1u64) == '\r' {
+                eol = "\r"
+                content_end -= 1u64
+            } else {
+                eol = consume_eol_str(input, mut c)
+            }
+            let rk_end: u64 = content_end
+            if opt.allow_inline_comments {
+                for i in key_raw_start..content_end {
+                    if opt.is_comment_byte(input.byte(i)) {
+                        rk_end = i
+                        break
+                    }
+                }
+            }
+            while rk_end > key_raw_start && is_hws(input.byte(rk_end - 1u64)) {
+                rk_end -= 1u64
+            }
+            nodes.push(.Entry {
+                section: cur_sec.clone(),
+                subsection: cur_sub.clone(),
+                leading_ws: move leading_ws,
+                raw_key: input[key_raw_start..rk_end].clone(),
+                key: move final_key,
+                before_delim: "",
+                delim: "",
+                after_delim: "",
+                quote_style: .None,
+                raw_value: "",
+                value: "true",
+                trailing: input[rk_end..content_end].clone(),
+                line_ending: move eol,
+                modified: false,
+            })
+            continue
+        }
+
+        // Delimiter was consumed at `c.pos - 1`
+        let delim_pos: u64 = c.pos - 1u64
+        let delim_str: str = input[delim_pos..c.pos].clone()
+        let rk_end: u64 = delim_pos
+        while rk_end > key_raw_start && is_hws(input.byte(rk_end - 1u64)) {
+            rk_end -= 1u64
+        }
+        let raw_key_str: str = input[key_raw_start..rk_end].clone()
+        let before_delim_str: str = input[rk_end..delim_pos].clone()
+
+        let ad_start: u64 = c.pos
+        skip_hws(input, mut c)
+        let after_delim_str: str = input[ad_start..c.pos].clone()
+
+        let (raw_val, decoded_val, qstyle, trailing, eol) = parse_cst_value(input, mut c, opt)?
+        nodes.push(.Entry {
+            section: cur_sec.clone(),
+            subsection: cur_sub.clone(),
+            leading_ws: move leading_ws,
+            raw_key: move raw_key_str,
+            key: move final_key,
+            before_delim: move before_delim_str,
+            delim: move delim_str,
+            after_delim: move after_delim_str,
+            quote_style: qstyle,
+            raw_value: move raw_val,
+            value: move decoded_val,
+            trailing: move trailing,
+            line_ending: move eol,
+            modified: false,
+        })
+    }
+
+    Document {
+        has_bom,
+        default_line_ending: move default_eol,
+        options: opt,
+        nodes: move nodes,
+    }
+}
+
+/// Parses an INI string into a format-preserving CST `Document` with default options.
+pub fn parse_document(input: str) -> Document fails { IniError } {
+    parse_document_opt(input, ParseOption.default())?
+}
+
+priv fn format_quoted_value(val: str, quote: u8, mut out: std.text.Builder) {
+    out.push_byte(quote)
+    let pos: u64 = 0u64
+    let n: u64 = val.len()
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(val, pos)
+        let cp: u32 = dec.c
+        if cp == 92u32 {
+            out.push_str("\\\\")
+        } else if cp == quote.to_u32() {
+            out.push_byte('\\')
+            out.push_byte(quote)
+        } else if cp == 10u32 {
+            out.push_str("\\n")
+        } else if cp == 13u32 {
+            out.push_str("\\r")
+        } else if cp == 9u32 {
+            out.push_str("\\t")
+        } else if cp == 0u32 {
+            out.push_str("\\0")
+        } else {
+            out.push_str_range(val, pos, dec.len)
+        }
+        pos += dec.len
+    }
+    out.push_byte(quote)
+}
+
+/// Renders a format-preserving CST `Document` into `out`.
+/// Unmodified nodes emit their exact original bytes; modified nodes preserve surrounding formatting.
+pub fn format_document_into(doc: Document, mut out: std.text.Builder) {
+    if doc.has_bom {
+        out.push_str("\u{feff}")
+    }
+    let n: u64 = doc.nodes.len()
+    for i in 0u64..n {
+        match doc.nodes[i] {
+            .Blank { raw } => out.push_str(raw),
+            .Comment { raw } => out.push_str(raw),
+            .SectionHeader { leading_ws, raw_header, name, subsection, trailing, line_ending, modified } => {
+                out.push_str(leading_ws)
+                if !modified {
+                    out.push_str(raw_header)
+                } else {
+                    out.push_byte('[')
+                    escape_ini_into(name, .Basics, false, mut out)
+                    if subsection is .Some(sub) {
+                        out.push_byte(' ')
+                        write_git_subsection_quoted(sub, mut out)
+                    }
+                    out.push_byte(']')
+                }
+                out.push_str(trailing)
+                out.push_str(line_ending)
+            },
+            .Entry {
+                leading_ws, raw_key, before_delim, delim, after_delim,
+                quote_style, raw_value, value, trailing, line_ending, modified, ..
+            } => {
+                out.push_str(leading_ws)
+                out.push_str(raw_key)
+                out.push_str(before_delim)
+                if !modified {
+                    out.push_str(delim)
+                    out.push_str(after_delim)
+                    out.push_str(raw_value)
+                } else {
+                    if delim.is_empty() {
+                        out.push_str(" = ")
+                    } else {
+                        out.push_str(delim)
+                        out.push_str(after_delim)
+                    }
+                    match quote_style {
+                        .Double => format_quoted_value(value, '"', mut out),
+                        .Single => format_quoted_value(value, '\'', mut out),
+                        .None => escape_ini_into(value, .Basics, false, mut out),
+                    }
+                }
+                out.push_str(trailing)
+                out.push_str(line_ending)
+            },
+        }
+    }
+}
+
+/// Renders a format-preserving CST `Document` back to a string.
+pub fn format_document(doc: Document) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    format_document_into(doc, mut out)
+    out.finish()
+}
+
+/// Renders `doc` back to a string (method shorthand).
+pub fn Document.to_string(doc: Document) -> str {
+    format_document(doc)
+}
+
+@inline
+priv fn doc_sec_matches(
+    opt: ParseOption,
+    sec_a: Option<str>,
+    sub_a: Option<str>,
+    sec_b: Option<str>,
+    sub_b: Option<str>,
+) -> bool {
+    opt_str_matches(sec_a, sec_b, opt.case_insensitive_sections)
+        && opt_str_matches(sub_a, sub_b, false)
+}
+
+/// Looks up the first decoded value for `(section, subsection, key)` in `doc`.
+pub fn Document.get_sub(doc: Document, section: Option<str>, subsection: Option<str>, key: str) -> Option<view str> from { doc } {
+    let n: u64 = doc.nodes.len()
+    for i in 0u64..n {
+        if doc.nodes[i] is .Entry { section: esec, subsection: esub, key: ek, value: ev, .. } {
+            if doc_sec_matches(doc.options, esec, esub, section, subsection)
+                && str_matches(ek, key, doc.options.case_insensitive_keys)
+            {
+                return .Some(ev)
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up the first decoded value for `(section, key)` in `doc`.
+pub fn Document.get(doc: Document, section: Option<str>, key: str) -> Option<view str> from { doc } {
+    let n: u64 = doc.nodes.len()
+    for i in 0u64..n {
+        if doc.nodes[i] is .Entry { section: esec, subsection: esub, key: ek, value: ev, .. } {
+            if doc_sec_matches(doc.options, esec, esub, section, .None)
+                && str_matches(ek, key, doc.options.case_insensitive_keys)
+            {
+                return .Some(ev)
+            }
+        }
+    }
+    .None
+}
+
+/// Collects all decoded values for `(section, key)` in `doc`.
+pub fn Document.get_all(doc: Document, section: Option<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = doc.nodes.len()
+    for i in 0u64..n {
+        if doc.nodes[i] is .Entry { section: esec, subsection: esub, key: ek, value: ev, .. } {
+            if doc_sec_matches(doc.options, esec, esub, section, .None)
+                && str_matches(ek, key, doc.options.case_insensitive_keys)
+            {
+                out.push(ev.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn ensure_trailing_eol(mut doc: Document, idx: u64) {
+    if idx >= doc.nodes.len() {
+        return
+    }
+    let eol: str = doc.default_line_ending.clone()
+    match doc.nodes[idx] {
+        .SectionHeader { line_ending, .. } => {
+            if line_ending.is_empty() {
+                if doc.nodes[idx] is .SectionHeader { leading_ws, raw_header, name, subsection, trailing, modified, .. } {
+                    let updated: CstNode = .SectionHeader {
+                        leading_ws: leading_ws.clone(),
+                        raw_header: raw_header.clone(),
+                        name: name.clone(),
+                        subsection: subsection.clone(),
+                        trailing: trailing.clone(),
+                        line_ending: move eol,
+                        modified,
+                    }
+                    doc.nodes[idx] = move updated
+                }
+            }
+        },
+        .Entry { line_ending, .. } => {
+            if line_ending.is_empty() {
+                if doc.nodes[idx] is .Entry {
+                    section, subsection, leading_ws, raw_key, key, before_delim,
+                    delim, after_delim, quote_style, raw_value, value, trailing, modified, ..
+                } {
+                    let updated: CstNode = .Entry {
+                        section: section.clone(),
+                        subsection: subsection.clone(),
+                        leading_ws: leading_ws.clone(),
+                        raw_key: raw_key.clone(),
+                        key: key.clone(),
+                        before_delim: before_delim.clone(),
+                        delim: delim.clone(),
+                        after_delim: after_delim.clone(),
+                        quote_style,
+                        raw_value: raw_value.clone(),
+                        value: value.clone(),
+                        trailing: trailing.clone(),
+                        line_ending: move eol,
+                        modified,
+                    }
+                    doc.nodes[idx] = move updated
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn insert_node_at(mut doc: Document, at: u64, move node: CstNode) {
+    if at > 0u64 {
+        ensure_trailing_eol(mut doc, at - 1u64)
+    }
+    let n: u64 = doc.nodes.len()
+    let next: Vec<CstNode> = Vec.with_capacity<CstNode>(n + 1u64)
+    for i in 0u64..at {
+        next.push(doc.nodes[i].clone())
+    }
+    next.push(move node)
+    for i in at..n {
+        next.push(doc.nodes[i].clone())
+    }
+    doc.nodes = move next
+}
+
+/// Updates an existing entry in `(section, subsection)` in place (preserving indentation, spacing,
+/// quote style, inline comments, and line ending), or inserts a new entry into that section
+/// (creating the section header at the end of the document if it does not yet exist).
+pub fn Document.set_sub(mut doc: Document, section: Option<str>, subsection: Option<str>, key: str, value: str) {
+    let n: u64 = doc.nodes.len()
+    // 1. Try updating existing entry in place
+    for i in 0u64..n {
+        if doc.nodes[i] is .Entry {
+            section: esec, subsection: esub, leading_ws, raw_key, key: ek,
+            before_delim, delim, after_delim, quote_style, raw_value, trailing, line_ending, ..
+        } {
+            if doc_sec_matches(doc.options, esec, esub, section, subsection)
+                && str_matches(ek, key, doc.options.case_insensitive_keys)
+            {
+                let updated: CstNode = .Entry {
+                    section: esec.clone(),
+                    subsection: esub.clone(),
+                    leading_ws: leading_ws.clone(),
+                    raw_key: raw_key.clone(),
+                    key: ek.clone(),
+                    before_delim: before_delim.clone(),
+                    delim: delim.clone(),
+                    after_delim: after_delim.clone(),
+                    quote_style,
+                    raw_value: raw_value.clone(),
+                    value: value.clone(),
+                    trailing: trailing.clone(),
+                    line_ending: line_ending.clone(),
+                    modified: true,
+                }
+                doc.nodes[i] = move updated
+                return
+            }
+        }
+    }
+
+    // 2. Otherwise find the last node belonging to `(section, subsection)` so comments above the next section stay put
+    let insert_pos: Option<u64> = .None
+    let style_ws: str = ""
+    let style_before: str = ""
+    let style_delim: str = "="
+    let style_after: str = ""
+    for i in 0u64..n {
+        match doc.nodes[i] {
+            .SectionHeader { name, subsection: hsub, .. } => {
+                if doc_sec_matches(doc.options, .Some(name.clone()), hsub, section, subsection) {
+                    insert_pos = .Some(i + 1u64)
+                }
+            },
+            .Entry { section: esec, subsection: esub, leading_ws, before_delim, delim, after_delim, .. } => {
+                if doc_sec_matches(doc.options, esec, esub, section, subsection) {
+                    insert_pos = .Some(i + 1u64)
+                    style_ws = leading_ws.clone()
+                    style_before = before_delim.clone()
+                    if !delim.is_empty() {
+                        style_delim = delim.clone()
+                        style_after = after_delim.clone()
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if section.is_none() && insert_pos.is_none() {
+        // Insert into general section before the first named SectionHeader
+        let first_hdr: u64 = n
+        for i in 0u64..n {
+            if doc.nodes[i] is .SectionHeader { .. } {
+                first_hdr = i
+                break
+            }
+        }
+        insert_pos = .Some(first_hdr)
+    }
+
+    let eol: str = doc.default_line_ending.clone()
+    let new_entry: CstNode = .Entry {
+        section: section.clone(),
+        subsection: subsection.clone(),
+        leading_ws: move style_ws,
+        raw_key: escape_ini_str(key, .Basics),
+        key: key.clone(),
+        before_delim: move style_before,
+        delim: move style_delim,
+        after_delim: move style_after,
+        quote_style: .None,
+        raw_value: "",
+        value: value.clone(),
+        trailing: "",
+        line_ending: eol.clone(),
+        modified: true,
+    }
+
+    match insert_pos {
+        .Some(pos) => insert_node_at(mut doc, pos, move new_entry),
+        .None => {
+            if doc.nodes.len() > 0u64 {
+                ensure_trailing_eol(mut doc, doc.nodes.len() - 1u64)
+                doc.nodes.push(.Blank { raw: eol.clone() })
+            }
+            if section is .Some(sec_name) {
+                doc.nodes.push(.SectionHeader {
+                    leading_ws: "",
+                    raw_header: "",
+                    name: sec_name.clone(),
+                    subsection: subsection.clone(),
+                    trailing: "",
+                    line_ending: eol.clone(),
+                    modified: true,
+                })
+            }
+            doc.nodes.push(move new_entry)
+        },
+    }
+}
+
+/// Updates or inserts `key = value` in `section` while preserving surrounding comments & style.
+pub fn Document.set(mut doc: Document, section: Option<str>, key: str, value: str) {
+    doc.set_sub(section, .None, key, value)
+}
+
+/// Appends a new `(key, value)` entry to `section` without replacing existing entries.
+pub fn Document.append(mut doc: Document, section: Option<str>, key: str, value: str) {
+    let n: u64 = doc.nodes.len()
+    let insert_pos: Option<u64> = .None
+    let style_ws: str = ""
+    let style_before: str = ""
+    let style_delim: str = "="
+    let style_after: str = ""
+    for i in 0u64..n {
+        match doc.nodes[i] {
+            .SectionHeader { name, subsection, .. } => {
+                if doc_sec_matches(doc.options, .Some(name.clone()), subsection, section, .None) {
+                    insert_pos = .Some(i + 1u64)
+                }
+            },
+            .Entry { section: esec, subsection: esub, leading_ws, before_delim, delim, after_delim, .. } => {
+                if doc_sec_matches(doc.options, esec, esub, section, .None) {
+                    insert_pos = .Some(i + 1u64)
+                    style_ws = leading_ws.clone()
+                    style_before = before_delim.clone()
+                    if !delim.is_empty() {
+                        style_delim = delim.clone()
+                        style_after = after_delim.clone()
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let eol: str = doc.default_line_ending.clone()
+    let new_entry: CstNode = .Entry {
+        section: section.clone(),
+        subsection: .None,
+        leading_ws: move style_ws,
+        raw_key: escape_ini_str(key, .Basics),
+        key: key.clone(),
+        before_delim: move style_before,
+        delim: move style_delim,
+        after_delim: move style_after,
+        quote_style: .None,
+        raw_value: "",
+        value: value.clone(),
+        trailing: "",
+        line_ending: eol.clone(),
+        modified: true,
+    }
+    match insert_pos {
+        .Some(pos) => insert_node_at(mut doc, pos, move new_entry),
+        .None => {
+            if doc.nodes.len() > 0u64 {
+                ensure_trailing_eol(mut doc, doc.nodes.len() - 1u64)
+                doc.nodes.push(.Blank { raw: eol.clone() })
+            }
+            if section is .Some(sec_name) {
+                doc.nodes.push(.SectionHeader {
+                    leading_ws: "",
+                    raw_header: "",
+                    name: sec_name.clone(),
+                    subsection: .None,
+                    trailing: "",
+                    line_ending: eol.clone(),
+                    modified: true,
+                })
+            }
+            doc.nodes.push(move new_entry)
+        },
+    }
+}
+
+/// Removes the first entry matching `(section, key)` without disturbing comments, returning its value.
+pub fn Document.remove(mut doc: Document, section: Option<str>, key: str) -> Option<str> {
+    let n: u64 = doc.nodes.len()
+    let found_idx: Option<u64> = .None
+    let found_val: str = ""
+    for i in 0u64..n {
+        if doc.nodes[i] is .Entry { section: esec, subsection: esub, key: ek, value: ev, .. } {
+            if doc_sec_matches(doc.options, esec, esub, section, .None)
+                && str_matches(ek, key, doc.options.case_insensitive_keys)
+            {
+                found_idx = .Some(i)
+                found_val = ev.clone()
+                break
+            }
+        }
+    }
+    let idx: u64 = match found_idx {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let kept: Vec<CstNode> = Vec.with_capacity<CstNode>(n - 1u64)
+    for i in 0u64..n {
+        if i != idx {
+            kept.push(doc.nodes[i].clone())
+        }
+    }
+    doc.nodes = move kept
+    .Some(move found_val)
+}
+
+/// Removes a section header and all entries inside it while leaving comments outside it intact.
+pub fn Document.remove_section(mut doc: Document, section: str) -> bool {
+    let n: u64 = doc.nodes.len()
+    let removed: bool = false
+    let kept: Vec<CstNode> = Vec.with_capacity<CstNode>(n)
+    let want: Option<str> = .Some(section.clone())
+    for i in 0u64..n {
+        let drop_it: bool = match doc.nodes[i] {
+            .SectionHeader { name, subsection, .. } =>
+                doc_sec_matches(doc.options, .Some(name.clone()), subsection, want, .None),
+            .Entry { section: esec, subsection: esub, .. } =>
+                doc_sec_matches(doc.options, esec, esub, want, .None),
+            _ => false,
+        }
+        if drop_it {
+            removed = true
+        } else {
+            kept.push(doc.nodes[i].clone())
+        }
+    }
+    doc.nodes = move kept
+    removed
+}
+
+/// Appends a full-line comment (prefixing with `# ` if it doesn't already start with `#` or `;`).
+pub fn Document.add_comment(mut doc: Document, text: str) {
+    if doc.nodes.len() > 0u64 {
+        ensure_trailing_eol(mut doc, doc.nodes.len() - 1u64)
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(text.len() + 4u64)
+    if text.is_empty() || (text.byte(0u64) != '#' && text.byte(0u64) != ';') {
+        b.push_str("# ")
+    }
+    b.push_str(text)
+    b.push_str(doc.default_line_ending)
+    doc.nodes.push(.Comment { raw: b.finish() })
+}
+
+/// Projects the CST `Document` into a structured DOM `Ini`.
+pub fn Document.to_ini(doc: Document) -> Ini {
+    let ini: Ini = Ini.with_options(doc.options)
+    let cur_sec_idx: u64 = 0u64
+    let n: u64 = doc.nodes.len()
+    for i in 0u64..n {
+        match doc.nodes[i] {
+            .SectionHeader { name, subsection, .. } => {
+                cur_sec_idx = ini_push_section(mut ini, .Some(name.clone()), subsection)
+            },
+            .Entry { key, value, .. } => {
+                ini_append_at_section(mut ini, cur_sec_idx, key, value)
+            },
+            _ => {},
+        }
+    }
+    ini
+}

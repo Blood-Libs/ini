@@ -1,0 +1,367 @@
+/// Ergonomic typed value accessors (`get_bool`, `get_i64`, `get_u64`, `get_f64`)
+/// and lossless JSON export (`to_json`, `to_json_pretty`, `to_json_value`).
+namespace ini
+
+/// Parses an INI boolean string (`true/false`, `yes/no`, `on/off`, `1/0`, ASCII case-insensitive).
+pub fn parse_ini_bool(s: str) -> bool fails { IniError } {
+    let t: str = trim_hws_str(s)
+    if std.text.eq_ignore_ascii_case(t, "true")
+        || std.text.eq_ignore_ascii_case(t, "yes")
+        || std.text.eq_ignore_ascii_case(t, "on")
+        || t == "1"
+    {
+        true
+    } else if std.text.eq_ignore_ascii_case(t, "false")
+        || std.text.eq_ignore_ascii_case(t, "no")
+        || std.text.eq_ignore_ascii_case(t, "off")
+        || t == "0"
+    {
+        false
+    } else {
+        fail IniError.value_error(.InvalidBool)
+    }
+}
+
+/// Parses an INI signed 64-bit integer (trimming outer horizontal whitespace).
+pub fn parse_ini_i64(s: str) -> i64 fails { IniError } {
+    let t: str = trim_hws_str(s)
+    try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => fail IniError.value_error(.InvalidInt),
+    }
+}
+
+/// Parses an INI unsigned 64-bit integer (trimming outer horizontal whitespace).
+pub fn parse_ini_u64(s: str) -> u64 fails { IniError } {
+    let t: str = trim_hws_str(s)
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => fail IniError.value_error(.InvalidInt),
+    }
+}
+
+/// Parses an INI 64-bit floating-point number (trimming outer horizontal whitespace).
+pub fn parse_ini_f64(s: str) -> f64 fails { IniError } {
+    let t: str = trim_hws_str(s)
+    try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => fail IniError.value_error(.InvalidFloat),
+    }
+}
+
+// --- Properties typed getters ---
+
+/// Reads `key` as a boolean (`true/false/yes/no/on/off/1/0`). Returns `.None` if absent.
+pub fn Properties.get_bool(p: Properties, key: str) -> Option<bool> fails { IniError } {
+    match p.get(key) {
+        .Some(v) => .Some(parse_ini_bool(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` as a boolean, returning `default` if absent or unparseable.
+pub fn Properties.get_bool_or(p: Properties, key: str, default: bool) -> bool {
+    match p.get(key) {
+        .Some(v) => try { parse_ini_bool(v)? } catch { IniError { .. } => default },
+        .None => default,
+    }
+}
+
+/// Reads `key` as an `i64`. Returns `.None` if absent.
+pub fn Properties.get_i64(p: Properties, key: str) -> Option<i64> fails { IniError } {
+    match p.get(key) {
+        .Some(v) => .Some(parse_ini_i64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` as an `i64`, returning `default` if absent or unparseable.
+pub fn Properties.get_i64_or(p: Properties, key: str, default: i64) -> i64 {
+    match p.get(key) {
+        .Some(v) => try { parse_ini_i64(v)? } catch { IniError { .. } => default },
+        .None => default,
+    }
+}
+
+/// Reads `key` as a `u64`. Returns `.None` if absent.
+pub fn Properties.get_u64(p: Properties, key: str) -> Option<u64> fails { IniError } {
+    match p.get(key) {
+        .Some(v) => .Some(parse_ini_u64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` as an `f64`. Returns `.None` if absent.
+pub fn Properties.get_f64(p: Properties, key: str) -> Option<f64> fails { IniError } {
+    match p.get(key) {
+        .Some(v) => .Some(parse_ini_f64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` as an `f64`, returning `default` if absent or unparseable.
+pub fn Properties.get_f64_or(p: Properties, key: str, default: f64) -> f64 {
+    match p.get(key) {
+        .Some(v) => try { parse_ini_f64(v)? } catch { IniError { .. } => default },
+        .None => default,
+    }
+}
+
+// --- Ini typed getters ---
+
+/// Reads `key` from `section` as a boolean (`true/false/yes/no/on/off/1/0`).
+pub fn Ini.get_bool(ini: Ini, section: Option<str>, key: str) -> Option<bool> fails { IniError } {
+    match ini.get_from(section, key) {
+        .Some(v) => .Some(parse_ini_bool(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` from `(section, subsection)` as a boolean.
+pub fn Ini.get_bool_sub(ini: Ini, section: Option<str>, subsection: Option<str>, key: str) -> Option<bool> fails { IniError } {
+    match ini.get_from_sub(section, subsection, key) {
+        .Some(v) => .Some(parse_ini_bool(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` from `section` as a boolean, returning `default` if absent or invalid.
+pub fn Ini.get_bool_or(ini: Ini, section: Option<str>, key: str, default: bool) -> bool {
+    match ini.get_from(section, key) {
+        .Some(v) => try { parse_ini_bool(v)? } catch { IniError { .. } => default },
+        .None => default,
+    }
+}
+
+/// Reads `key` from `section` as an `i64`.
+pub fn Ini.get_i64(ini: Ini, section: Option<str>, key: str) -> Option<i64> fails { IniError } {
+    match ini.get_from(section, key) {
+        .Some(v) => .Some(parse_ini_i64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` from `(section, subsection)` as an `i64`.
+pub fn Ini.get_i64_sub(ini: Ini, section: Option<str>, subsection: Option<str>, key: str) -> Option<i64> fails { IniError } {
+    match ini.get_from_sub(section, subsection, key) {
+        .Some(v) => .Some(parse_ini_i64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` from `section` as an `i64`, returning `default` if absent or invalid.
+pub fn Ini.get_i64_or(ini: Ini, section: Option<str>, key: str, default: i64) -> i64 {
+    match ini.get_from(section, key) {
+        .Some(v) => try { parse_ini_i64(v)? } catch { IniError { .. } => default },
+        .None => default,
+    }
+}
+
+/// Reads `key` from `section` as a `u64`.
+pub fn Ini.get_u64(ini: Ini, section: Option<str>, key: str) -> Option<u64> fails { IniError } {
+    match ini.get_from(section, key) {
+        .Some(v) => .Some(parse_ini_u64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` from `section` as an `f64`.
+pub fn Ini.get_f64(ini: Ini, section: Option<str>, key: str) -> Option<f64> fails { IniError } {
+    match ini.get_from(section, key) {
+        .Some(v) => .Some(parse_ini_f64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` from `(section, subsection)` as an `f64`.
+pub fn Ini.get_f64_sub(ini: Ini, section: Option<str>, subsection: Option<str>, key: str) -> Option<f64> fails { IniError } {
+    match ini.get_from_sub(section, subsection, key) {
+        .Some(v) => .Some(parse_ini_f64(v)?),
+        .None => .None,
+    }
+}
+
+/// Reads `key` from `section` as an `f64`, returning `default` if absent or invalid.
+pub fn Ini.get_f64_or(ini: Ini, section: Option<str>, key: str, default: f64) -> f64 {
+    match ini.get_from(section, key) {
+        .Some(v) => try { parse_ini_f64(v)? } catch { IniError { .. } => default },
+        .None => default,
+    }
+}
+
+// --- JSON bridge ---
+
+/// Converts `Properties` into a `std.json.Value` object; duplicate keys become JSON string arrays.
+pub fn Properties.to_json_value(p: Properties) -> std.json.Value {
+    let entries: [Property] = p.iter()
+    let ci: bool = p.is_case_insensitive()
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let n: u64 = entries.len()
+    for i in 0u64..n {
+        let k: view str = entries[i].key
+        let seen: bool = for j in 0u64..i {
+            if str_matches(entries[j].key, k, ci) {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen {
+            continue
+        }
+        let all: Vec<str> = p.get_all(k)
+        keys.push(k.to_owned())
+        if all.len() == 1u64 {
+            values.push(.Str { value: all[0u64].clone() })
+        } else {
+            let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            arr.reserve(all.len())
+            for a_i in 0u64..all.len() {
+                arr.push(.Str { value: all[a_i].clone() })
+            }
+            values.push(.List { items: move arr })
+        }
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+/// Serializes `Properties` as a compact JSON object string.
+pub fn Properties.to_json(p: Properties) -> str {
+    std.json.encode(p.to_json_value())
+}
+
+/// Serializes `Properties` as a pretty-printed JSON object string.
+pub fn Properties.to_json_pretty(p: Properties) -> str {
+    std.json.encode_pretty(p.to_json_value())
+}
+
+priv fn insert_json_entry(mut keys: buf<str>, mut values: buf<std.json.Value>, move k: str, move v: std.json.Value) {
+    keys.push(move k)
+    values.push(move v)
+}
+
+/// Converts an `Ini` document into a `std.json.Value` object:
+/// - General section properties sit at the top level.
+/// - Named sections map to `"section": { ... }` (duplicate sections become an array of objects).
+/// - Git-config subsections map to nested `"section": { "subsection": { ... } }`.
+/// - Duplicate keys within a section become JSON arrays of strings.
+pub fn Ini.to_json_value(ini: Ini) -> std.json.Value {
+    let secs: [Section] = ini.iter()
+    let n: u64 = secs.len()
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+
+    // 1. Emit general section properties at root level
+    for i in 0u64..n {
+        if secs[i].name.is_none() && secs[i].subsection.is_none() && !secs[i].props.is_empty() {
+            if secs[i].props.to_json_value() is .Object { keys: gk, values: gv } {
+                let gn: u64 = gk.len()
+                for gi in 0u64..gn {
+                    insert_json_entry(mut keys, mut values, gk[gi].clone(), gv[gi].clone())
+                }
+            }
+        }
+    }
+
+    // 2. Emit named sections and grouped Git subsections in first-appearance order
+    for i in 0u64..n {
+        let sec_name: view str = match secs[i].name {
+            .Some(sn) => sn,
+            .None => continue,
+        }
+        // Skip if we already handled this section name
+        let already: bool = for prev in 0u64..i {
+            if secs[prev].name is .Some(pn) {
+                if str_matches(pn, sec_name, ini.case_insensitive_sections) {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if already {
+            continue
+        }
+
+        // Check whether this section name has any subsections
+        let has_sub: bool = false
+        let plain_count: u64 = 0u64
+        for j in i..n {
+            if secs[j].name is .Some(jn) {
+                if str_matches(jn, sec_name, ini.case_insensitive_sections) {
+                    if secs[j].subsection.is_some() {
+                        has_sub = true
+                    } else {
+                        plain_count += 1u64
+                    }
+                }
+            }
+        }
+
+        if !has_sub {
+            if plain_count == 1u64 {
+                insert_json_entry(mut keys, mut values, sec_name.to_owned(), secs[i].props.to_json_value())
+            } else {
+                let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                arr.reserve(plain_count)
+                for j in i..n {
+                    if secs[j].name is .Some(jn) {
+                        if str_matches(jn, sec_name, ini.case_insensitive_sections) && secs[j].subsection.is_none() {
+                            arr.push(secs[j].props.to_json_value())
+                        }
+                    }
+                }
+                insert_json_entry(mut keys, mut values, sec_name.to_owned(), .List { items: move arr })
+            }
+        } else {
+            let sk: buf<str> = std.buf.new<str>()
+            let sv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for j in i..n {
+                if secs[j].name is .Some(jn) {
+                    if !str_matches(jn, sec_name, ini.case_insensitive_sections) {
+                        continue
+                    }
+                    match secs[j].subsection {
+                        .None => {
+                            if secs[j].props.to_json_value() is .Object { keys: pk, values: pv } {
+                                for pi in 0u64..pk.len() {
+                                    insert_json_entry(mut sk, mut sv, pk[pi].clone(), pv[pi].clone())
+                                }
+                            }
+                        },
+                        .Some(sub_name) => {
+                            insert_json_entry(mut sk, mut sv, sub_name.clone(), secs[j].props.to_json_value())
+                        },
+                    }
+                }
+            }
+            insert_json_entry(mut keys, mut values, sec_name.to_owned(), .Object { keys: move sk, values: move sv })
+        }
+    }
+
+    .Object { keys: move keys, values: move values }
+}
+
+/// Serializes `ini` into a compact JSON string.
+pub fn Ini.to_json(ini: Ini) -> str {
+    std.json.encode(ini.to_json_value())
+}
+
+/// Serializes `ini` into a pretty-printed JSON string.
+pub fn Ini.to_json_pretty(ini: Ini) -> str {
+    std.json.encode_pretty(ini.to_json_value())
+}
+
+/// Serializes `ini` into a compact JSON string (free-function shorthand).
+pub fn to_json(ini: Ini) -> str {
+    ini.to_json()
+}
+
+/// Serializes `ini` into a pretty-printed JSON string (free-function shorthand).
+pub fn to_json_pretty(ini: Ini) -> str {
+    ini.to_json_pretty()
+}

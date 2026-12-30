@@ -1,0 +1,9 @@
+/// `ini`: a pure Blood INI parser, format-preserving CST editor, Git-config subsection
+/// handler, zero-alloc fast-path validator/reader, and Java `.properties` codec.
+Package {
+    name: "ini"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

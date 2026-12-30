@@ -1,0 +1,93 @@
+/// Structured error types and diagnostics with 1-based line/column and 0-based byte offset.
+namespace ini
+
+/// Specific category of INI or Java `.properties` parse/conversion failure.
+@derive(Copy, Eq, Show)
+pub enum IniErrorKind {
+    UnexpectedEof,
+    UnclosedSection,
+    UnclosedQuote,
+    MissingKey,
+    InlineCommentNotAllowed,
+    InvalidEscape,
+    InvalidUnicodeEscape,
+    InvalidCodePoint,
+    InvalidCarriageReturn,
+    TrailingSectionChars,
+    InvalidGitSubsection,
+    InvalidUtf8,
+    UnpairedSurrogate,
+    InvalidBool,
+    InvalidInt,
+    InvalidFloat,
+}
+
+/// Static human-readable default description for each `IniErrorKind` (zero-alloc).
+pub fn IniErrorKind.message(kind: IniErrorKind) -> str {
+    match kind {
+        .UnexpectedEof => "unexpected end of input",
+        .UnclosedSection => "unclosed section header (expected ']')",
+        .UnclosedQuote => "unclosed quoted value",
+        .MissingKey => "missing key before delimiter",
+        .InlineCommentNotAllowed => "inline comments are not enabled",
+        .InvalidEscape => "invalid escape sequence",
+        .InvalidUnicodeEscape => "invalid unicode escape sequence",
+        .InvalidCodePoint => "invalid unicode scalar code point",
+        .InvalidCarriageReturn => "carriage return not followed by line feed",
+        .TrailingSectionChars => "unexpected trailing characters after section header",
+        .InvalidGitSubsection => "malformed git-config subsection header",
+        .InvalidUtf8 => "input is not valid UTF-8",
+        .UnpairedSurrogate => "unpaired UTF-16 surrogate in unicode escape",
+        .InvalidBool => "invalid boolean value",
+        .InvalidInt => "invalid integer value",
+        .InvalidFloat => "invalid floating-point value",
+    }
+}
+
+/// Parse or typed-conversion error carrying exact 1-based `line`/`col` and 0-based `byte_offset`.
+@derive(Eq, Show)
+pub struct IniError {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+    pub kind: IniErrorKind,
+    pub detail: str,
+}
+
+/// Creates a new `IniError` with explicit location and message.
+pub fn IniError.new(line: u64, col: u64, byte_offset: u64, kind: IniErrorKind, detail: str) -> IniError {
+    IniError {
+        line,
+        col,
+        byte_offset,
+        kind,
+        detail: detail.clone(),
+    }
+}
+
+/// Creates a zero-allocation `IniError` using the kind's static default message.
+@inline
+pub fn IniError.at(line: u64, col: u64, byte_offset: u64, kind: IniErrorKind) -> IniError {
+    IniError {
+        line,
+        col,
+        byte_offset,
+        kind,
+        detail: kind.message(),
+    }
+}
+
+/// Creates an `IniError` without source coordinates (for typed value conversion helpers).
+@inline
+pub fn IniError.value_error(kind: IniErrorKind) -> IniError {
+    IniError.at(0u64, 0u64, 0u64, kind)
+}
+
+/// Formats the error as `"line:col (byte offset): detail"` (or `"detail"` when unlocated).
+pub fn IniError.format(e: IniError) -> str {
+    if e.line == 0u64 && e.col == 0u64 {
+        e.detail.clone()
+    } else {
+        "${e.line}:${e.col} (byte ${e.byte_offset}): ${e.detail}"
+    }
+}

@@ -1,0 +1,771 @@
+/// Insertion-order-preserving INI DOM with multi-value keys, duplicate sections,
+/// Git-config subsections, and lazy HashDoS-safe `std.SecureMap` indexing.
+namespace ini
+
+priv const INDEX_THRESHOLD: u64 = 8u64
+
+@inline
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x49u8, 0x4eu8, 0x49u8, 0x5fu8, 0x42u8, 0x4cu8, 0x4fu8, 0x4fu8,
+        0x44u8, 0x5fu8, 0x30u8, 0x31u8, 0x5fu8, 0x53u8, 0x49u8, 0x50u8,
+    ])
+}
+
+@inline
+priv fn str_matches(a: str, b: str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        std.text.eq_ignore_ascii_case(a, b)
+    } else {
+        a == b
+    }
+}
+
+@inline
+priv fn opt_str_matches(a: Option<str>, b: Option<str>, case_insensitive: bool) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(sa), .Some(sb)) => str_matches(sa, sb, case_insensitive),
+        _ => false,
+    }
+}
+
+@inline
+priv fn normalize_str(s: str, case_insensitive: bool) -> str {
+    if case_insensitive {
+        std.text.ascii_lower_str(s)
+    } else {
+        s.clone()
+    }
+}
+
+/// A single key-value entry preserving its exact original key spelling and decoded value.
+@derive(Eq, Show)
+pub struct Property {
+    pub key: str,
+    pub value: str,
+}
+
+/// Ordered multi-map of key-value pairs inside one INI section (or Java `.properties` document).
+/// Small sections (`<= 8` entries) avoid hash-table allocations; larger sections automatically
+/// promote to an internal `std.SecureMap` index for O(1) lookups immune to HashDoS.
+pub struct Properties {
+    priv entries: Vec<Property>,
+    priv case_insensitive: bool,
+    priv has_duplicates: bool,
+    priv indexed: bool,
+    priv index: std.SecureMap<str, u64>,
+}
+
+impl std.Eq for Properties {
+    fn eq(a: Self, b: Self) -> bool {
+        a.entries == b.entries
+    }
+}
+
+/// Creates an empty case-sensitive `Properties` collection.
+pub fn Properties.new() -> Properties {
+    Properties {
+        entries: Vec.new<Property>(),
+        case_insensitive: false,
+        has_duplicates: false,
+        indexed: false,
+        index: std.SecureMap.with_key<str, u64>(default_sip_key()),
+    }
+}
+
+/// Creates an empty ASCII case-insensitive `Properties` collection.
+pub fn Properties.new_case_insensitive() -> Properties {
+    Properties {
+        entries: Vec.new<Property>(),
+        case_insensitive: true,
+        has_duplicates: false,
+        indexed: false,
+        index: std.SecureMap.with_key<str, u64>(default_sip_key()),
+    }
+}
+
+impl std.Default for Properties {
+    fn default() -> Self {
+        Properties.new()
+    }
+}
+
+priv fn Properties.rebuild_index(mut p: Properties) {
+    p.index.clear()
+    p.has_duplicates = false
+    let n: u64 = p.entries.len()
+    for i in 0u64..n {
+        let k: str = normalize_str(p.entries[i].key, p.case_insensitive)
+        if p.index.contains_str(k) {
+            p.has_duplicates = true
+        } else {
+            p.index.insert(move k, i)
+        }
+    }
+    p.indexed = true
+}
+
+priv fn Properties.find_first_index(p: Properties, key: str) -> Option<u64> {
+    if p.indexed {
+        if p.case_insensitive {
+            let norm: str = std.text.ascii_lower_str(key)
+            match p.index.get_view_str(norm) {
+                .Some(idx) => .Some(idx),
+                .None => .None,
+            }
+        } else {
+            match p.index.get_view_str(key) {
+                .Some(idx) => .Some(idx),
+                .None => .None,
+            }
+        }
+    } else {
+        let n: u64 = p.entries.len()
+        for i in 0u64..n {
+            if str_matches(p.entries[i].key, key, p.case_insensitive) {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+}
+
+/// Number of distinct keys in `p` (matches `rust-ini`'s `Properties::len`).
+pub fn Properties.len(p: Properties) -> u64 {
+    if p.indexed {
+        return p.index.len()
+    }
+    let n: u64 = p.entries.len()
+    if !p.has_duplicates || n <= 1u64 {
+        return n
+    }
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        let seen: bool = for j in 0u64..i {
+            if str_matches(p.entries[j].key, p.entries[i].key, p.case_insensitive) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Total number of stored `(key, value)` pairs including duplicates.
+@inline
+pub fn Properties.entries_len(p: Properties) -> u64 {
+    p.entries.len()
+}
+
+/// Returns `true` if there are no properties stored.
+@inline
+pub fn Properties.is_empty(p: Properties) -> bool {
+    p.entries.is_empty()
+}
+
+/// Returns `true` if keys are matched case-insensitively.
+@inline
+pub fn Properties.is_case_insensitive(p: Properties) -> bool {
+    p.case_insensitive
+}
+
+/// Borrows all `(key, value)` pairs in insertion order without allocation.
+@inline
+pub fn Properties.iter(p: Properties) -> [Property] from { p } {
+    p.entries.view_of()
+}
+
+/// Returns `true` if `key` exists in `p`.
+pub fn Properties.contains_key(p: Properties, key: str) -> bool {
+    p.find_first_index(key).is_some()
+}
+
+/// Returns the first value associated with `key`, if present.
+pub fn Properties.get(p: Properties, key: str) -> Option<view str> from { p } {
+    match p.find_first_index(key) {
+        .Some(idx) => .Some(p.entries[idx].value),
+        .None => .None,
+    }
+}
+
+/// Returns the last value associated with `key` (useful for Git-config last-wins semantics).
+pub fn Properties.get_last(p: Properties, key: str) -> Option<view str> from { p } {
+    let first: u64 = match p.find_first_index(key) {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    if !p.has_duplicates {
+        return .Some(p.entries[first].value)
+    }
+    let last_idx: u64 = first
+    let n: u64 = p.entries.len()
+    for i in (first + 1u64)..n {
+        if str_matches(p.entries[i].key, key, p.case_insensitive) {
+            last_idx = i
+        }
+    }
+    .Some(p.entries[last_idx].value)
+}
+
+/// Returns the first value associated with `key`, or `default` if absent.
+pub fn Properties.get_or(p: Properties, key: str, default: view str) -> view str from { p, default } {
+    match p.get(key) {
+        .Some(v) => v,
+        .None => default,
+    }
+}
+
+/// Returns all values associated with `key` in insertion order.
+pub fn Properties.get_all(p: Properties, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let first: u64 = match p.find_first_index(key) {
+        .Some(idx) => idx,
+        .None => return out,
+    }
+    out.push(p.entries[first].value.clone())
+    if !p.has_duplicates {
+        return out
+    }
+    let n: u64 = p.entries.len()
+    for i in (first + 1u64)..n {
+        if str_matches(p.entries[i].key, key, p.case_insensitive) {
+            out.push(p.entries[i].value.clone())
+        }
+    }
+    out
+}
+
+/// Inserts or replaces all existing values of `key` with a single `(key, value)` pair,
+/// preserving the original slot position when replacing.
+pub fn Properties.insert(mut p: Properties, key: str, value: str) {
+    let first_opt: Option<u64> = p.find_first_index(key)
+    match first_opt {
+        .None => {
+            let idx: u64 = p.entries.len()
+            p.entries.push(Property { key: key.clone(), value: value.clone() })
+            if p.indexed {
+                let norm: str = normalize_str(key, p.case_insensitive)
+                p.index.insert(move norm, idx)
+            } else if p.entries.len() > INDEX_THRESHOLD {
+                p.rebuild_index()
+            }
+        },
+        .Some(first) => {
+            p.entries[first].key = key.clone()
+            p.entries[first].value = value.clone()
+            if p.has_duplicates {
+                let kept: Vec<Property> = Vec.with_capacity<Property>(p.entries.len())
+                let n: u64 = p.entries.len()
+                for i in 0u64..n {
+                    if i <= first || !str_matches(p.entries[i].key, key, p.case_insensitive) {
+                        kept.push(Property {
+                            key: p.entries[i].key.clone(),
+                            value: p.entries[i].value.clone(),
+                        })
+                    }
+                }
+                p.entries = move kept
+                if p.indexed {
+                    p.rebuild_index()
+                } else {
+                    // Check if any duplicates remain for other keys
+                    let dup: bool = false
+                    let m: u64 = p.entries.len()
+                    for i in 0u64..m {
+                        for j in (i + 1u64)..m {
+                            if str_matches(p.entries[i].key, p.entries[j].key, p.case_insensitive) {
+                                dup = true
+                                break
+                            }
+                        }
+                        if dup { break }
+                    }
+                    p.has_duplicates = dup
+                }
+            }
+        },
+    }
+}
+
+/// Appends a `(key, value)` pair without removing existing entries for `key`.
+pub fn Properties.append(mut p: Properties, key: str, value: str) {
+    let idx: u64 = p.entries.len()
+    let existed: bool = p.find_first_index(key).is_some()
+    p.entries.push(Property { key: key.clone(), value: value.clone() })
+    if existed {
+        p.has_duplicates = true
+    } else if p.indexed {
+        let norm: str = normalize_str(key, p.case_insensitive)
+        p.index.insert(move norm, idx)
+    }
+    if !p.indexed && p.entries.len() > INDEX_THRESHOLD {
+        p.rebuild_index()
+    }
+}
+
+/// Removes the first entry matching `key`, returning its value if found.
+pub fn Properties.remove(mut p: Properties, key: str) -> Option<str> {
+    let first: u64 = match p.find_first_index(key) {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    let removed_val: str = p.entries[first].value.clone()
+    let kept: Vec<Property> = Vec.with_capacity<Property>(p.entries.len() - 1u64)
+    let n: u64 = p.entries.len()
+    for i in 0u64..n {
+        if i != first {
+            kept.push(Property {
+                key: p.entries[i].key.clone(),
+                value: p.entries[i].value.clone(),
+            })
+        }
+    }
+    p.entries = move kept
+    if p.indexed {
+        p.rebuild_index()
+    }
+    .Some(move removed_val)
+}
+
+/// Removes all entries matching `key`, returning their values in insertion order.
+pub fn Properties.remove_all(mut p: Properties, key: str) -> Vec<str> {
+    let removed: Vec<str> = Vec.new<str>()
+    if p.find_first_index(key).is_none() {
+        return removed
+    }
+    let kept: Vec<Property> = Vec.with_capacity<Property>(p.entries.len())
+    let n: u64 = p.entries.len()
+    for i in 0u64..n {
+        if str_matches(p.entries[i].key, key, p.case_insensitive) {
+            removed.push(p.entries[i].value.clone())
+        } else {
+            kept.push(Property {
+                key: p.entries[i].key.clone(),
+                value: p.entries[i].value.clone(),
+            })
+        }
+    }
+    p.entries = move kept
+    if p.indexed {
+        p.rebuild_index()
+    }
+    removed
+}
+
+/// Clears all properties in `p`.
+pub fn Properties.clear(mut p: Properties) {
+    p.entries.clear()
+    p.has_duplicates = false
+    p.indexed = false
+    p.index.clear()
+}
+
+/// One section block inside an `Ini` document.
+/// `name == .None` denotes the general (root) section; `subsection == .Some(s)` denotes a
+/// Git-config subsection `[name "s"]`.
+@derive(Eq)
+pub struct Section {
+    pub name: Option<str>,
+    pub subsection: Option<str>,
+    pub props: Properties,
+}
+
+/// Complete INI DOM preserving section order, duplicate sections, multi-value keys,
+/// and Git-config subsections.
+pub struct Ini {
+    priv sections: Vec<Section>,
+    priv case_insensitive_keys: bool,
+    priv case_insensitive_sections: bool,
+    priv git_subsections: bool,
+}
+
+impl std.Eq for Ini {
+    fn eq(a: Self, b: Self) -> bool {
+        a.sections == b.sections
+    }
+}
+
+/// Creates a new `Ini` containing an empty general (root) section, matching `rust-ini`.
+pub fn Ini.new() -> Ini {
+    let sections: Vec<Section> = Vec.new<Section>()
+    sections.push(Section {
+        name: .None,
+        subsection: .None,
+        props: Properties.new(),
+    })
+    Ini {
+        sections: move sections,
+        case_insensitive_keys: false,
+        case_insensitive_sections: false,
+        git_subsections: false,
+    }
+}
+
+/// Creates a new `Ini` configured with dialect matching flags from `opt`.
+pub fn Ini.with_options(opt: ParseOption) -> Ini {
+    let sections: Vec<Section> = Vec.new<Section>()
+    let general_props: Properties = if opt.case_insensitive_keys {
+        Properties.new_case_insensitive()
+    } else {
+        Properties.new()
+    }
+    sections.push(Section {
+        name: .None,
+        subsection: .None,
+        props: move general_props,
+    })
+    Ini {
+        sections: move sections,
+        case_insensitive_keys: opt.case_insensitive_keys,
+        case_insensitive_sections: opt.case_insensitive_sections,
+        git_subsections: opt.git_subsections,
+    }
+}
+
+impl std.Default for Ini {
+    fn default() -> Self {
+        Ini.new()
+    }
+}
+
+@inline
+priv fn Ini.section_matches(ini: Ini, s: Section, name: Option<str>, subsection: Option<str>) -> bool {
+    opt_str_matches(s.name, name, ini.case_insensitive_sections)
+        && opt_str_matches(s.subsection, subsection, false)
+}
+
+priv fn Ini.find_section_index(ini: Ini, name: Option<str>, subsection: Option<str>) -> Option<u64> {
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], name, subsection) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Ini.new_props(ini: Ini) -> Properties {
+    if ini.case_insensitive_keys {
+        Properties.new_case_insensitive()
+    } else {
+        Properties.new()
+    }
+}
+
+/// Appends a fresh section block and returns its index (used by the parser for duplicate sections).
+priv fn ini_push_section(mut ini: Ini, name: Option<str>, subsection: Option<str>) -> u64 {
+    let props: Properties = ini.new_props()
+    let idx: u64 = ini.sections.len()
+    ini.sections.push(Section {
+        name: name.clone(),
+        subsection: subsection.clone(),
+        props: move props,
+    })
+    idx
+}
+
+/// Appends a key-value pair directly into section index `sec_idx`.
+priv fn ini_append_at_section(mut ini: Ini, sec_idx: u64, key: str, value: str) {
+    ini.sections[sec_idx].props.append(key, value)
+}
+
+/// Number of distinct `(section, subsection)` headers (matches `rust-ini`'s `Ini::len`).
+pub fn Ini.len(ini: Ini) -> u64 {
+    let n: u64 = ini.sections.len()
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        let seen: bool = for j in 0u64..i {
+            if ini.section_matches(ini.sections[j], ini.sections[i].name, ini.sections[i].subsection) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Total number of section blocks, counting repeated `[section]` occurrences separately.
+@inline
+pub fn Ini.sections_len(ini: Ini) -> u64 {
+    ini.sections.len()
+}
+
+/// Returns `true` if `ini` contains zero sections.
+@inline
+pub fn Ini.is_empty(ini: Ini) -> bool {
+    ini.sections.is_empty()
+}
+
+/// Removes all sections and properties.
+pub fn Ini.clear(mut ini: Ini) {
+    ini.sections.clear()
+}
+
+/// Borrows all sections in insertion order without allocation.
+@inline
+pub fn Ini.iter(ini: Ini) -> [Section] from { ini } {
+    ini.sections.view_of()
+}
+
+/// Returns the general (root, unnamed) section, if present.
+pub fn Ini.general_section(ini: Ini) -> Option<view Properties> from { ini } {
+    ini.section_sub(.None, .None)
+}
+
+/// Returns the first section matching `name` (with no subsection).
+pub fn Ini.section(ini: Ini, name: Option<str>) -> Option<view Properties> from { ini } {
+    ini.section_sub(name, .None)
+}
+
+/// Returns the first section matching `(name, subsection)`.
+pub fn Ini.section_sub(ini: Ini, name: Option<str>, subsection: Option<str>) -> Option<view Properties> from { ini } {
+    match ini.find_section_index(name, subsection) {
+        .Some(idx) => .Some(ini.sections[idx].props),
+        .None => .None,
+    }
+}
+
+/// Returns cloned copies of all section blocks matching `name` (with no subsection).
+pub fn Ini.section_all(ini: Ini, name: Option<str>) -> Vec<Properties> {
+    ini.section_all_sub(name, .None)
+}
+
+/// Returns cloned copies of all section blocks matching `(name, subsection)`.
+pub fn Ini.section_all_sub(ini: Ini, name: Option<str>, subsection: Option<str>) -> Vec<Properties> {
+    let out: Vec<Properties> = Vec.new<Properties>()
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], name, subsection) {
+            out.push(ini.sections[i].props.clone())
+        }
+    }
+    out
+}
+
+/// Lists all distinct section names in insertion order (excluding subsections unless standalone).
+pub fn Ini.sections(ini: Ini) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.new<Option<str>>()
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.sections[i].subsection.is_some() {
+            continue
+        }
+        let dup: bool = for j in 0u64..out.len() {
+            if opt_str_matches(out[j], ini.sections[i].name, ini.case_insensitive_sections) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(ini.sections[i].name.clone())
+        }
+    }
+    out
+}
+
+/// Lists all distinct Git-config subsection names under `section` in insertion order.
+pub fn Ini.subsections(ini: Ini, section: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if opt_str_matches(ini.sections[i].name, .Some(section.clone()), ini.case_insensitive_sections) {
+            if ini.sections[i].subsection is .Some(sub) {
+                let dup: bool = for j in 0u64..out.len() {
+                    if out[j] == sub {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push(sub.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Gets the first value for `key` in `section` (without subsection).
+pub fn Ini.get_from(ini: Ini, section: Option<str>, key: str) -> Option<view str> from { ini } {
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], section, .None) {
+            if ini.sections[i].props.get(key) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Gets the first value for `key` in `section`, or returns `default`.
+pub fn Ini.get_from_or(ini: Ini, section: Option<str>, key: str, default: view str) -> view str from { ini, default } {
+    match ini.get_from(section, key) {
+        .Some(v) => v,
+        .None => default,
+    }
+}
+
+/// Gets the first value for `key` in `(section, subsection)`.
+pub fn Ini.get_from_sub(ini: Ini, section: Option<str>, subsection: Option<str>, key: str) -> Option<view str> from { ini } {
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], section, subsection) {
+            if ini.sections[i].props.get(key) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Gets the first value for `key` in `(section, subsection)`, or returns `default`.
+pub fn Ini.get_from_sub_or(ini: Ini, section: Option<str>, subsection: Option<str>, key: str, default: view str) -> view str from { ini, default } {
+    match ini.get_from_sub(section, subsection, key) {
+        .Some(v) => v,
+        .None => default,
+    }
+}
+
+/// Gets the last value for `key` in `section` across all matching section blocks.
+pub fn Ini.get_last_from(ini: Ini, section: Option<str>, key: str) -> Option<view str> from { ini } {
+    let found: Option<u64> = .None
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], section, .None) && ini.sections[i].props.contains_key(key) {
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(idx) => ini.sections[idx].props.get_last(key),
+        .None => .None,
+    }
+}
+
+/// Gets the last value for `key` in `(section, subsection)` across all matching blocks.
+pub fn Ini.get_last_from_sub(ini: Ini, section: Option<str>, subsection: Option<str>, key: str) -> Option<view str> from { ini } {
+    let found: Option<u64> = .None
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], section, subsection) && ini.sections[i].props.contains_key(key) {
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(idx) => ini.sections[idx].props.get_last(key),
+        .None => .None,
+    }
+}
+
+/// Gets all values for `key` across all blocks matching `section` in insertion order.
+pub fn Ini.get_all_from(ini: Ini, section: Option<str>, key: str) -> Vec<str> {
+    ini.get_all_from_sub(section, .None, key)
+}
+
+/// Gets all values for `key` across all blocks matching `(section, subsection)` in insertion order.
+pub fn Ini.get_all_from_sub(ini: Ini, section: Option<str>, subsection: Option<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], section, subsection) {
+            let vals: Vec<str> = ini.sections[i].props.get_all(key)
+            for v in move vals {
+                out.push(move v)
+            }
+        }
+    }
+    out
+}
+
+/// Sets (replaces or inserts) `key = value` in `section`, creating the section if absent.
+pub fn Ini.set_to(mut ini: Ini, section: Option<str>, key: str, value: str) {
+    ini.set_to_sub(section, .None, key, value)
+}
+
+/// Sets (replaces or inserts) `key = value` in `(section, subsection)`, creating it if absent.
+pub fn Ini.set_to_sub(mut ini: Ini, section: Option<str>, subsection: Option<str>, key: str, value: str) {
+    match ini.find_section_index(section, subsection) {
+        .Some(idx) => ini.sections[idx].props.insert(key, value),
+        .None => {
+            let idx: u64 = ini_push_section(mut ini, section, subsection)
+            ini.sections[idx].props.insert(key, value)
+        },
+    }
+}
+
+/// Appends a (possibly duplicate) `key = value` entry to `section`, creating the section if absent.
+pub fn Ini.append_to(mut ini: Ini, section: Option<str>, key: str, value: str) {
+    ini.append_to_sub(section, .None, key, value)
+}
+
+/// Appends a (possibly duplicate) `key = value` entry to `(section, subsection)`.
+pub fn Ini.append_to_sub(mut ini: Ini, section: Option<str>, subsection: Option<str>, key: str, value: str) {
+    match ini.find_section_index(section, subsection) {
+        .Some(idx) => ini.sections[idx].props.append(key, value),
+        .None => {
+            let idx: u64 = ini_push_section(mut ini, section, subsection)
+            ini.sections[idx].props.append(key, value)
+        },
+    }
+}
+
+/// Deletes the first occurrence of `key` in `section`, returning its value if removed.
+pub fn Ini.delete_from(mut ini: Ini, section: Option<str>, key: str) -> Option<str> {
+    ini.delete_from_sub(section, .None, key)
+}
+
+/// Deletes the first occurrence of `key` in `(section, subsection)`, returning its value if removed.
+pub fn Ini.delete_from_sub(mut ini: Ini, section: Option<str>, subsection: Option<str>, key: str) -> Option<str> {
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if ini.section_matches(ini.sections[i], section, subsection) {
+            if ini.sections[i].props.remove(key) is .Some(v) {
+                return .Some(move v)
+            }
+        }
+    }
+    .None
+}
+
+/// Deletes the first section block matching `section`, returning its properties if found.
+pub fn Ini.delete_section(mut ini: Ini, section: Option<str>) -> Option<Properties> {
+    ini.delete_section_sub(section, .None)
+}
+
+/// Deletes the first Git-config subsection `[section "subsection"]`, returning its properties if found.
+pub fn Ini.delete_subsection(mut ini: Ini, section: str, subsection: str) -> Option<Properties> {
+    ini.delete_section_sub(.Some(section.clone()), .Some(subsection.clone()))
+}
+
+/// Deletes the first section block matching `(section, subsection)`.
+pub fn Ini.delete_section_sub(mut ini: Ini, section: Option<str>, subsection: Option<str>) -> Option<Properties> {
+    let idx: u64 = match ini.find_section_index(section, subsection) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let removed: Properties = ini.sections[idx].props.clone()
+    let kept: Vec<Section> = Vec.with_capacity<Section>(ini.sections.len() - 1u64)
+    let n: u64 = ini.sections.len()
+    for i in 0u64..n {
+        if i != idx {
+            kept.push(Section {
+                name: ini.sections[i].name.clone(),
+                subsection: ini.sections[i].subsection.clone(),
+                props: ini.sections[i].props.clone(),
+            })
+        }
+    }
+    ini.sections = move kept
+    .Some(move removed)
+}

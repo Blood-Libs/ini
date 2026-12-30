@@ -1,0 +1,361 @@
+/// Conformant Java `.properties` (`java.util.Properties.load` / `store`) parser and serializer.
+/// Supports `=`, `:`, and whitespace delimiters, `#` and `!` comments, backslash line
+/// continuations (stripping leading whitespace on continued lines), `\t`, `\n`, `\r`, `\f`,
+/// and `\uXXXX` escapes including UTF-16 surrogate pairs.
+namespace ini
+
+@inline
+priv fn is_prop_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 12u8
+}
+
+priv fn prop_skip_ws(src: str, mut c: Cursor) {
+    while !cursor_at_eof(src, c) && is_prop_ws(cursor_peek(src, c)) {
+        let _ = cursor_advance(src, mut c)
+    }
+}
+
+priv fn prop_is_continuation(src: str, c: Cursor) -> bool {
+    if cursor_at_eof(src, c) || cursor_peek(src, c) != '\\' {
+        return false
+    }
+    if c.pos + 1u64 >= src.len() {
+        return false
+    }
+    let nb: u8 = src.byte(c.pos + 1u64)
+    nb == '\n' || nb == '\r'
+}
+
+/// Consumes `\` + line break (`\r\n`, `\n`, or `\r`) + leading whitespace (`' '`, `'\t'`, `'\f'`)
+/// on the next natural line.
+priv fn prop_consume_continuation(src: str, mut c: Cursor) {
+    // Consume '\'
+    let _ = cursor_advance(src, mut c)
+    skip_line_break(src, mut c)
+    prop_skip_ws(src, mut c)
+}
+
+/// Parses 4 strict hexadecimal digits for a Java `\uXXXX` escape.
+priv fn prop_parse_hex4(src: str, mut c: Cursor) -> u32 fails { IniError } {
+    let val: u32 = 0u32
+    for _ in 0u64..4u64 {
+        if cursor_at_eof(src, c) {
+            fail cursor_err(c, .InvalidUnicodeEscape)
+        }
+        let b: u8 = cursor_advance(src, mut c)
+        let d: u8 = hex_digit_val(b)
+        if d == 255u8 {
+            fail cursor_err(c, .InvalidUnicodeEscape)
+        }
+        val = (val << 4u32) | d.to_u32()
+    }
+    val
+}
+
+/// Parses a Java `.properties` escape body immediately after `\` has been consumed
+/// (caller has already ruled out line continuation `\<newline>`).
+priv fn prop_parse_escape(src: str, mut c: Cursor, mut out: std.text.Builder) fails { IniError } {
+    if cursor_at_eof(src, c) {
+        return
+    }
+    let esc_start: Cursor = c
+    let b: u8 = cursor_advance(src, mut c)
+    if b == 't' {
+        out.push_byte('\t')
+    } else if b == 'n' {
+        out.push_byte('\n')
+    } else if b == 'r' {
+        out.push_byte('\r')
+    } else if b == 'f' {
+        out.push_byte(12u8)
+    } else if b == 'u' {
+        let u1: u32 = prop_parse_hex4(src, mut c)?
+        if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+            // High surrogate: must be followed by \uXXXX low surrogate (allowing line continuation between them)
+            while prop_is_continuation(src, c) {
+                prop_consume_continuation(src, mut c)
+            }
+            if c.pos + 2u64 <= src.len() && src.byte(c.pos) == '\\' && src.byte(c.pos + 1u64) == 'u' {
+                let _ = cursor_advance(src, mut c)
+                let _ = cursor_advance(src, mut c)
+                let u2: u32 = prop_parse_hex4(src, mut c)?
+                if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                    let combined: u32 = 0x10000u32 + ((u1 - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                    let _ = out.push_scalar(combined)
+                } else {
+                    fail cursor_err(esc_start, .UnpairedSurrogate)
+                }
+            } else {
+                fail cursor_err(esc_start, .UnpairedSurrogate)
+            }
+        } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+            fail cursor_err(esc_start, .UnpairedSurrogate)
+        } else {
+            let _ = out.push_scalar(u1)
+        }
+    } else if b < 128u8 {
+        out.push_byte(b)
+    } else {
+        let dec: std.text.Decoded = std.text.decode_char(src, esc_start.pos)
+        out.push_str_range(src, esc_start.pos, dec.len)
+        let rem: u64 = dec.len - 1u64
+        for _ in 0u64..rem {
+            let _ = cursor_advance(src, mut c)
+        }
+    }
+}
+
+priv fn parse_properties_inner(input: str, keep_duplicates: bool) -> Properties fails { IniError } {
+    let props: Properties = Properties.new()
+    let c: Cursor = Cursor { pos: 0u64, line: 1u64, col: 1u64 }
+
+    while !cursor_at_eof(input, c) {
+        prop_skip_ws(input, mut c)
+        if cursor_at_eof(input, c) {
+            break
+        }
+        let b: u8 = cursor_peek(input, c)
+        if is_line_break(b) {
+            skip_line_break(input, mut c)
+            continue
+        }
+        // Comment lines start with '#' or '!' and never continue across lines.
+        if b == '#' || b == '!' {
+            skip_comment_to_eol(input, mut c)
+            skip_line_break(input, mut c)
+            continue
+        }
+
+        // Parse key until unescaped '=', ':', whitespace, or end of logical line
+        let key_buf: std.text.Builder = std.text.Builder.new()
+        while !cursor_at_eof(input, c) {
+            let kb: u8 = cursor_peek(input, c)
+            if is_line_break(kb) || kb == '=' || kb == ':' || is_prop_ws(kb) {
+                break
+            }
+            if kb == '\\' {
+                if prop_is_continuation(input, c) {
+                    prop_consume_continuation(input, mut c)
+                } else {
+                    let _ = cursor_advance(input, mut c)
+                    prop_parse_escape(input, mut c, mut key_buf)?
+                }
+            } else {
+                let ch_start: u64 = c.pos
+                let dec: std.text.Decoded = std.text.decode_char(input, ch_start)
+                key_buf.push_str_range(input, ch_start, dec.len)
+                for _ in 0u64..dec.len {
+                    let _ = cursor_advance(input, mut c)
+                }
+            }
+        }
+
+        // Skip whitespace (and line continuations) between key and optional '=' / ':'
+        while !cursor_at_eof(input, c) {
+            if is_prop_ws(cursor_peek(input, c)) {
+                let _ = cursor_advance(input, mut c)
+            } else if prop_is_continuation(input, c) {
+                prop_consume_continuation(input, mut c)
+            } else {
+                break
+            }
+        }
+
+        // Consume at most one '=' or ':' delimiter, then skip following whitespace
+        if !cursor_at_eof(input, c) {
+            let db: u8 = cursor_peek(input, c)
+            if db == '=' || db == ':' {
+                let _ = cursor_advance(input, mut c)
+                while !cursor_at_eof(input, c) {
+                    if is_prop_ws(cursor_peek(input, c)) {
+                        let _ = cursor_advance(input, mut c)
+                    } else if prop_is_continuation(input, c) {
+                        prop_consume_continuation(input, mut c)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
+        // Parse value until end of logical line (trailing whitespace is preserved per Java spec)
+        let val_buf: std.text.Builder = std.text.Builder.new()
+        while !cursor_at_eof(input, c) {
+            let vb: u8 = cursor_peek(input, c)
+            if is_line_break(vb) {
+                skip_line_break(input, mut c)
+                break
+            }
+            if vb == '\\' {
+                if prop_is_continuation(input, c) {
+                    prop_consume_continuation(input, mut c)
+                } else {
+                    let _ = cursor_advance(input, mut c)
+                    prop_parse_escape(input, mut c, mut val_buf)?
+                }
+            } else {
+                let ch_start: u64 = c.pos
+                let dec: std.text.Decoded = std.text.decode_char(input, ch_start)
+                val_buf.push_str_range(input, ch_start, dec.len)
+                for _ in 0u64..dec.len {
+                    let _ = cursor_advance(input, mut c)
+                }
+            }
+        }
+
+        let k: str = key_buf.finish()
+        let v: str = val_buf.finish()
+        if keep_duplicates {
+            props.append(k, v)
+        } else {
+            props.insert(k, v)
+        }
+    }
+
+    props
+}
+
+/// Parses a Java `.properties` document (last-key-wins, matching `java.util.Properties.load`).
+pub fn parse_properties(input: str) -> Properties fails { IniError } {
+    parse_properties_inner(input, false)?
+}
+
+/// Parses a Java `.properties` document retaining all duplicate keys in insertion order.
+pub fn parse_properties_all(input: str) -> Properties fails { IniError } {
+    parse_properties_inner(input, true)?
+}
+
+/// Parses a UTF-8 Java `.properties` byte slice.
+pub fn parse_properties_bytes(input: [u8]) -> Properties fails { IniError } {
+    let text: str = try {
+        std.bytes.to_str(input)?
+    } catch {
+        std.Malformed { at } => fail IniError.at(1u64, at + 1u64, at, .InvalidUtf8),
+    }
+    parse_properties(text)?
+}
+
+priv fn write_prop_unicode_escape(cp: u32, mut out: std.text.Builder) {
+    if cp <= 0xffffu32 {
+        out.push_str("\\u")
+        out.push_hex(cp.to_u64(), 4u64, .Upper)
+    } else {
+        let code: u32 = cp - 0x10000u32
+        let hi: u32 = 0xd800u32 + (code >> 10u32)
+        let lo: u32 = 0xdc00u32 + (code & 0x3ffu32)
+        out.push_str("\\u")
+        out.push_hex(hi.to_u64(), 4u64, .Upper)
+        out.push_str("\\u")
+        out.push_hex(lo.to_u64(), 4u64, .Upper)
+    }
+}
+
+priv fn escape_prop_text(s: str, is_key: bool, escape_unicode: bool, mut out: std.text.Builder) {
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    let leading_space: bool = true
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, pos)
+        let cp: u32 = dec.c
+        if cp == 32u32 {
+            if is_key || leading_space {
+                out.push_str("\\ ")
+            } else {
+                out.push_byte(' ')
+            }
+            pos += dec.len
+            continue
+        }
+        leading_space = false
+        if cp == 92u32 {
+            out.push_str("\\\\")
+        } else if cp == 9u32 {
+            out.push_str("\\t")
+        } else if cp == 10u32 {
+            out.push_str("\\n")
+        } else if cp == 13u32 {
+            out.push_str("\\r")
+        } else if cp == 12u32 {
+            out.push_str("\\f")
+        } else if cp == 61u32 || cp == 58u32 || cp == 35u32 || cp == 33u32 {
+            out.push_byte('\\')
+            out.push_byte(cp.to_u8())
+        } else if cp < 0x20u32 || cp == 0x7fu32 {
+            write_prop_unicode_escape(cp, mut out)
+        } else if cp > 0x7eu32 && escape_unicode {
+            write_prop_unicode_escape(cp, mut out)
+        } else {
+            out.push_str_range(s, pos, dec.len)
+        }
+        pos += dec.len
+    }
+}
+
+/// Writes `props` in canonical Java `.properties` format into `out`.
+pub fn write_properties_into(props: Properties, opt: PropertiesWriteOption, mut out: std.text.Builder) {
+    let sep: view str = opt.line_separator.as_str()
+    if opt.header_comment is .Some(comment) {
+        out.push_byte('#')
+        let pos: u64 = 0u64
+        let cn: u64 = comment.len()
+        while pos < cn {
+            let b: u8 = comment.byte(pos)
+            if b == '\n' {
+                out.push_str(sep)
+                out.push_byte('#')
+                pos += 1u64
+            } else if b == '\r' {
+                out.push_str(sep)
+                out.push_byte('#')
+                if pos + 1u64 < cn && comment.byte(pos + 1u64) == '\n' {
+                    pos += 2u64
+                } else {
+                    pos += 1u64
+                }
+            } else {
+                let dec: std.text.Decoded = std.text.decode_char(comment, pos)
+                out.push_str_range(comment, pos, dec.len)
+                pos += dec.len
+            }
+        }
+        out.push_str(sep)
+    }
+
+    let items: [Property] = props.iter()
+    if opt.sort_keys && items.len() > 1u64 {
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(items.len())
+        for i in 0u64..items.len() {
+            idxs.push(i)
+        }
+        idxs.sort_by { (ia: u64, ib: u64) -> Ordering =>
+            let ord: Ordering = std.Ord.cmp(items[ia].key, items[ib].key)
+            if ord is .Equal { std.Ord.cmp(ia, ib) } else { ord }
+        }
+        for i in 0u64..idxs.len() {
+            let prop: view Property = items[idxs[i]]
+            escape_prop_text(prop.key, true, opt.escape_unicode, mut out)
+            out.push_str(opt.kv_separator)
+            escape_prop_text(prop.value, false, opt.escape_unicode, mut out)
+            out.push_str(sep)
+        }
+    } else {
+        for i in 0u64..items.len() {
+            escape_prop_text(items[i].key, true, opt.escape_unicode, mut out)
+            out.push_str(opt.kv_separator)
+            escape_prop_text(items[i].value, false, opt.escape_unicode, mut out)
+            out.push_str(sep)
+        }
+    }
+}
+
+/// Serializes `props` to Java `.properties` text with explicit `PropertiesWriteOption`.
+pub fn write_properties_opt(props: Properties, opt: PropertiesWriteOption) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    write_properties_into(props, opt, mut out)
+    out.finish()
+}
+
+/// Serializes `props` to canonical Java `.properties` text using default options.
+pub fn write_properties(props: Properties) -> str {
+    write_properties_opt(props, PropertiesWriteOption.default())
+}

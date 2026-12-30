@@ -1,0 +1,153 @@
+/// Tests for format-preserving CST (`Document`) lossless roundtrips & surgical edits,
+/// plus `@budget(max_heap_allocs: 0)` verification for `validate_ini`, `get_raw_key`, and `scan_stats`.
+namespace ini
+
+// --- Format-preserving CST tests ---
+
+test "CST: byte-for-byte lossless roundtrip preserving comments, blanks, spacing, quotes, BOM, CRLF" {
+    let sample_lf: str = "; Top banner comment\n# Second comment\n\nroot_key = \"hello world\"\n\n[server]\n  # Bind address\n  host = 127.0.0.1\n  port : 8080\n  name = 'my-app'\n\n  [database]\n  url=postgres://localhost/db"
+    let doc: Document = parse_document(sample_lf)?
+    assert format_document(doc) == sample_lf
+    assert doc.get(.None, "root_key") == .Some("hello world")
+    assert doc.get(.Some("server"), "host") == .Some("127.0.0.1")
+    assert doc.get(.Some("server"), "port") == .Some("8080")
+    assert doc.get(.Some("server"), "name") == .Some("my-app")
+    assert doc.get(.Some("database"), "url") == .Some("postgres://localhost/db")
+
+    // With BOM, CRLF, and inline comments
+    let sample_crlf: str = "\u{feff}# BOM header\r\n[app] # app section\r\n  mode = \"prod\"  # keep inline\r\n  retries = 3 ; retry count\r\n"
+    let opt: ParseOption = ParseOption { allow_inline_comments: true, ..ParseOption.default() }
+    let doc2: Document = parse_document_opt(sample_crlf, opt)?
+    assert doc2.has_bom
+    assert format_document(doc2) == sample_crlf
+    assert doc2.get(.Some("app"), "mode") == .Some("prod")
+    assert doc2.get(.Some("app"), "retries") == .Some("3")
+}
+
+test "CST: surgical edits preserve comments, indentation, delimiter style, quote style, and inline comments" {
+    let src: str = "# Service config\n[server] # main listener\n  # Port setting\n  port = 8080  # default HTTP port\n  title = \"Old Title\" # display name\n  tag = 'v1'\n\n# Database section comment\n[db]\n  host : localhost\n"
+    let opt: ParseOption = ParseOption { allow_inline_comments: true, ..ParseOption.default() }
+    let doc: Document = parse_document_opt(src, opt)?
+
+    // Edit existing keys in place
+    doc.set(.Some("server"), "port", "9090")
+    doc.set(.Some("server"), "title", "New \"Quoted\" Title")
+    doc.set(.Some("server"), "tag", "v2")
+
+    // Insert a new key in [server] — should inherit `  ` indent & ` = ` spacing and sit BEFORE `# Database section comment`!
+    doc.set(.Some("server"), "workers", "8")
+
+    // Insert a brand new section at the end
+    doc.set(.Some("cache"), "ttl", "60")
+
+    let expected: str = "# Service config\n[server] # main listener\n  # Port setting\n  port = 9090  # default HTTP port\n  title = \"New \\\"Quoted\\\" Title\" # display name\n  tag = 'v2'\n  workers = 8\n\n# Database section comment\n[db]\n  host : localhost\n\n[cache]\nttl=60\n"
+    assert format_document(doc) == expected
+
+    // Verify re-parsing modified output matches logical values
+    let ini: Ini = parse_opt(format_document(doc), opt)?
+    assert ini.get_from(.Some("server"), "port") == .Some("9090")
+    assert ini.get_from(.Some("server"), "title") == .Some("New \"Quoted\" Title")
+    assert ini.get_from(.Some("server"), "tag") == .Some("v2")
+    assert ini.get_from(.Some("server"), "workers") == .Some("8")
+    assert ini.get_from(.Some("db"), "host") == .Some("localhost")
+    assert ini.get_from(.Some("cache"), "ttl") == .Some("60")
+}
+
+test "CST: remove key, remove section, add_comment, append, and to_ini projection" {
+    let src: str = "# keep header\n[a]\nk1 = 1\n# keep mid\nk2 = 2\n[b]\nx = 9\n"
+    let doc: Document = parse_document(src)?
+    assert doc.remove(.Some("a"), "k1") == .Some("1")
+    assert format_document(doc) == "# keep header\n[a]\n# keep mid\nk2 = 2\n[b]\nx = 9\n"
+
+    doc.append(.Some("a"), "k2", "2b")
+    assert doc.get_all(.Some("a"), "k2") == ["2", "2b"]
+
+    assert doc.remove_section("b")
+    assert !doc.remove_section("missing")
+    doc.add_comment("footer note")
+    let out: str = format_document(doc)
+    assert out.contains("# keep header\n")
+    assert out.contains("# keep mid\n")
+    assert !out.contains("[b]")
+    assert out.ends_with("# footer note\n")
+
+    let projected: Ini = doc.to_ini()
+    assert projected.get_all_from(.Some("a"), "k2") == ["2", "2b"]
+}
+
+test "CST: Git-config lossless roundtrip and subsection edit" {
+    let cfg: str = "# repo config\n[core]\n\tbare\n[remote \"origin\"]\n\turl = https://old.example/repo.git # upstream\n"
+    let doc: Document = parse_document_opt(cfg, ParseOption.git_config())?
+    assert format_document(doc) == cfg
+
+    doc.set_sub(.Some("remote"), .Some("origin"), "url", "https://new.example/repo.git")
+    let out: str = format_document(doc)
+    assert out == "# repo config\n[core]\n\tbare\n[remote \"origin\"]\n\turl = https://new.example/repo.git # upstream\n"
+
+    // Inline section+key and bare key update in CST
+    let inline_src: str = "[sec1]\na=1\n[sec2]foo=bar\n"
+    let doc_inline: Document = parse_document(inline_src)?
+    assert format_document(doc_inline) == inline_src
+    assert doc_inline.get(.Some("sec2"), "foo") == .Some("bar")
+
+    doc.set(.Some("core"), "bare", "false")
+    assert format_document(doc).contains("\tbare = false\n")
+}
+
+// --- Zero-alloc fast-path tests (@budget(max_heap_allocs: 0)) ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_and_lookup() -> bool fails { IniError } {
+    let ini_buf: view str = "\u{feff}; comment\nroot = ok\n[server]\nhost = 127.0.0.1\nport = \"8080\"\n[db]\nuser: admin\n"
+    validate_ini(ini_buf)?
+    let st: IniStats = scan_stats(ini_buf, ParseOption.default())?
+    let root_v: Option<view str> = get_raw_key(ini_buf, .None, "root")
+    let host_v: Option<view str> = get_raw_key(ini_buf, .Some("server"), "host")
+    let port_v: Option<view str> = get_raw_key(ini_buf, .Some("server"), "port")
+    let user_v: Option<view str> = get_raw_key(ini_buf, .Some("db"), "user")
+    let miss_v: Option<view str> = get_raw_key(ini_buf, .Some("db"), "missing")
+
+    let git_buf: view str = "[core]\n\tbare\n[remote \"origin\"]\n\turl = https://example.com/a.git # comment\n"
+    let gopt: ParseOption = ParseOption.git_config()
+    validate_ini_opt(git_buf, gopt)?
+    let bare_v: Option<view str> = get_raw_key_opt(git_buf, .Some("CORE"), "bare", gopt)
+    let url_v: Option<view str> = get_raw_key_sub(git_buf, .Some("remote"), .Some("origin"), "URL", gopt)
+    let wrong_case_sub: Option<view str> = get_raw_key_sub(git_buf, .Some("remote"), .Some("Origin"), "url", gopt)
+
+    st.sections == 2u64
+        && st.keys == 4u64
+        && st.comments == 1u64
+        && root_v == .Some("ok")
+        && host_v == .Some("127.0.0.1")
+        && port_v == .Some("8080")
+        && user_v == .Some("admin")
+        && miss_v == .None
+        && bare_v == .Some("true")
+        && url_v == .Some("https://example.com/a.git")
+        && wrong_case_sub == .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_rejects_bad_inputs() -> bool {
+    let r1: Result<(), IniError> = try validate_ini("[unclosed\na=1")
+    let r2: Result<(), IniError> = try validate_ini("[s]\n=nokey\n")
+    let r3: Result<(), IniError> = try validate_ini("[s]\nk=\"unclosed\n")
+    let r4: Result<(), IniError> = try validate_ini("k=\\xDFFF\n")
+    let r5: Result<(), IniError> = try validate_ini("[s] # disallowed inline\n")
+    let bad_utf8: [u8; 2] = [0xc0u8, 0xafu8]
+    let r6: Result<(), IniError> = try validate_ini(bad_utf8)
+    let r7: Result<(), IniError> = try validate_ini_opt("[remote \"bad]\na=1", ParseOption.git_config())
+
+    (r1 is .Err(IniError { kind: .UnclosedSection, .. }))
+        && (r2 is .Err(IniError { kind: .MissingKey, .. }))
+        && (r3 is .Err(IniError { kind: .UnclosedQuote, .. }))
+        && (r4 is .Err(IniError { kind: .InvalidCodePoint, .. }))
+        && (r5 is .Err(IniError { kind: .InlineCommentNotAllowed, .. }))
+        && (r6 is .Err(IniError { kind: .InvalidUtf8, .. }))
+        && (r7 is .Err(IniError { kind: .InvalidGitSubsection, .. }))
+}
+
+test "fast paths (validate_ini, scan_stats, get_raw_key) run with 0 heap allocations" {
+    assert zero_alloc_validate_and_lookup()?
+    assert zero_alloc_validate_rejects_bad_inputs()
+}

@@ -1,0 +1,162 @@
+/// Dialect conformance tests for Git-config (`[remote "origin"]`), Systemd unit files,
+/// and Java `.properties` (`java.util.Properties.load` / `store`).
+namespace ini
+
+// --- Git-config tests ---
+
+test "git-config: core, subsections, escapes, case sensitivity, bare keys, and inline comments" {
+    let cfg: str = "# Global git config\n[Core]\n\trepositoryformatversion = 0\n\tbare\n\tignorecase = true ; inline comment\n\tautocrlf = input # another comment\n\n[remote \"origin\"]\n\turl = https://github.com/Blood-Libs/ini.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\tfetch = +refs/tags/*:refs/tags/*\n\n[REMOTE \"Origin\"]\n\turl = https://example.com/case-sensitive.git\n\n[branch \"feat/a\\\"b\\\\c\"]\n\tremote = origin\n\tmerge = \"refs/heads/feat/a#not-comment\"\n\n[alias]\n\tst = status -sb\n\tlg = \"log --oneline\" \\\n\t  --decorate\n"
+    let d: Ini = parse_git_config(cfg)?
+
+    // Section names & keys are case-insensitive
+    assert d.get_from(.Some("core"), "repositoryformatversion") == .Some("0")
+    assert d.get_from(.Some("CORE"), "BARE") == .Some("true")
+    assert d.get_bool(.Some("core"), "bare")? == .Some(true)
+    assert d.get_bool(.Some("core"), "ignorecase")? == .Some(true)
+    assert d.get_from(.Some("core"), "autocrlf") == .Some("input")
+
+    // Subsection names are case-sensitive while parent section is case-insensitive
+    assert d.get_from_sub(.Some("remote"), .Some("origin"), "url")
+        == .Some("https://github.com/Blood-Libs/ini.git")
+    assert d.get_from_sub(.Some("REMOTE"), .Some("origin"), "url")
+        == .Some("https://github.com/Blood-Libs/ini.git")
+    assert d.get_from_sub(.Some("remote"), .Some("Origin"), "url")
+        == .Some("https://example.com/case-sensitive.git")
+    assert d.get_all_from_sub(.Some("remote"), .Some("origin"), "fetch")
+        == ["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"]
+
+    // Escaped quotes & backslashes inside subsection header and quoted value with '#'
+    assert d.get_from_sub(.Some("branch"), .Some("feat/a\"b\\c"), "remote") == .Some("origin")
+    assert d.get_from_sub(.Some("branch"), .Some("feat/a\"b\\c"), "merge")
+        == .Some("refs/heads/feat/a#not-comment")
+
+    // Line continuation & mid-value quoting
+    assert d.get_from(.Some("alias"), "lg") == .Some("log --oneline \t  --decorate")
+
+    // Listing subsections
+    let remotes: Vec<str> = d.subsections("remote")
+    assert remotes == ["origin", "Origin"]
+
+    // Roundtrip formatting of Git subsections escapes `"` and `\`
+    let out: str = format(d)
+    assert out.contains("[branch \"feat/a\\\"b\\\\c\"]")
+    let reparsed: Ini = parse_git_config(out)?
+    assert reparsed.get_from_sub(.Some("branch"), .Some("feat/a\"b\\c"), "remote") == .Some("origin")
+
+    // JSON export nests subsections under parent section
+    let j: str = to_json(d)
+    assert j.contains("\"origin\":{\"url\":\"https://github.com/Blood-Libs/ini.git\"")
+}
+
+test "git-config: legacy dot subsection syntax and malformed header diagnostics" {
+    let d: Ini = parse_git_config("[remote.Upstream]\nurl = git@host:repo.git\n")?
+    // Legacy dot subsections lowercase the subsection name per git-config(1)
+    assert d.get_from_sub(.Some("remote"), .Some("upstream"), "url") == .Some("git@host:repo.git")
+
+    let r1: Result<Ini, IniError> = try parse_git_config("[remote \"unclosed]\nurl=x\n")
+    assert r1 is .Err(IniError { kind: .InvalidGitSubsection, .. })
+
+    let r2: Result<Ini, IniError> = try parse_git_config("[remote \"ok\" trailing]\nurl=x\n")
+    assert r2 is .Err(IniError { kind: .InvalidGitSubsection, .. })
+
+    let r3: Result<Ini, IniError> = try parse_git_config("[]\na=1\n")
+    assert r3 is .Err(IniError { kind: .InvalidGitSubsection, .. })
+}
+
+// --- Systemd unit file tests ---
+
+test "systemd: .service with multiline ExecStart, comments mid-continuation, and raw quotes" {
+    let unit: str = "# Custom API daemon\n[Unit]\nDescription=Blood API Service (https://example.com:8443)\nAfter=network-online.target\nAfter=postgresql.service\n\n[Service]\nType=simple\nEnvironment=\"RUST_LOG=info\"\nEnvironment=\"BIND=0.0.0.0:8080\"\nExecStart=/usr/local/bin/api-server \\\n  --bind 0.0.0.0:8080 \\\n  # comment inside ExecStart continuation\n  ; semicolon comment inside continuation\n  --tls-cert /etc/ssl/cert.pem\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+    let d: Ini = parse_systemd(unit)?
+    assert d.get_from(.Some("Unit"), "Description")
+        == .Some("Blood API Service (https://example.com:8443)")
+    assert d.get_all_from(.Some("Unit"), "After")
+        == ["network-online.target", "postgresql.service"]
+    assert d.get_all_from(.Some("Service"), "Environment")
+        == ["\"RUST_LOG=info\"", "\"BIND=0.0.0.0:8080\""]
+    assert d.get_from(.Some("Service"), "ExecStart")
+        == .Some("/usr/local/bin/api-server --bind 0.0.0.0:8080 --tls-cert /etc/ssl/cert.pem")
+    assert d.get_i64(.Some("Service"), "RestartSec")? == .Some(5i64)
+    assert d.get_from(.Some("Install"), "WantedBy") == .Some("multi-user.target")
+}
+
+// --- Java .properties tests ---
+
+test "java properties: delimiters (=, :, whitespace), comments (#, !), and bare keys" {
+    let src: str = "# hash comment\n  ! bang comment with trailing slash \\\nnot.ignored = yes\n\nTruth = Beauty\n  Truth2:Beauty2\nTruth3 : Beauty3\nSpaceKey   SpaceValue\nTabKey\tTabValue\nFormFeedKey\u{c}FFValue\ncheeses\nmid.hash = a#b!c\nkeep.trailing = val   \n"
+    let p: Properties = parse_properties(src)?
+    assert p.get("not.ignored") == .Some("yes")
+    assert p.get("Truth") == .Some("Beauty")
+    assert p.get("Truth2") == .Some("Beauty2")
+    assert p.get("Truth3") == .Some("Beauty3")
+    assert p.get("SpaceKey") == .Some("SpaceValue")
+    assert p.get("TabKey") == .Some("TabValue")
+    assert p.get("FormFeedKey") == .Some("FFValue")
+    assert p.get("cheeses") == .Some("")
+    assert p.get("mid.hash") == .Some("a#b!c")
+    assert p.get("keep.trailing") == .Some("val   ")
+}
+
+test "java properties: line continuations, odd/even backslashes, and escapes" {
+    let src: str = "fruits = apple, banana, pear, \\\n         cantaloupe, watermelon, \\\n         kiwi, mango\nkey\\=with\\:delims\\ space = value\\twith\\nlines\\r\\f\neven.slashes = path\\\\\nnext.key = after_even\nodd.slashes = path\\\\\\\n    joined\nkey\\\n  cont = ok\nunicode.bmp = caf\\u00e9 \\u5B57\nunicode.emoji = \\uD83D\\uDE00\\uD83D\\uDC31\n"
+    let p: Properties = parse_properties(src)?
+    assert p.get("fruits") == .Some("apple, banana, pear, cantaloupe, watermelon, kiwi, mango")
+    assert p.get("key=with:delims space") == .Some("value\twith\nlines\r\u{c}")
+    assert p.get("even.slashes") == .Some("path\\")
+    assert p.get("next.key") == .Some("after_even")
+    assert p.get("odd.slashes") == .Some("path\\joined")
+    assert p.get("keycont") == .Some("ok")
+    assert p.get("unicode.bmp") == .Some("café 字")
+    assert p.get("unicode.emoji") == .Some("😀🐱")
+}
+
+test "java properties: duplicate keys last-wins vs parse_properties_all and error cases" {
+    let src: str = "k = first\nk = second\n"
+    let p1: Properties = parse_properties(src)?
+    assert p1.get("k") == .Some("second")
+    assert p1.entries_len() == 1u64
+
+    let p2: Properties = parse_properties_all(src)?
+    assert p2.get("k") == .Some("first")
+    assert p2.get_all("k") == ["first", "second"]
+
+    let bad_hex: Result<Properties, IniError> = try parse_properties("k = \\u12ZZ\n")
+    assert bad_hex is .Err(IniError { kind: .InvalidUnicodeEscape, .. })
+
+    let bad_surr: Result<Properties, IniError> = try parse_properties("k = \\uD83Dhello\n")
+    assert bad_surr is .Err(IniError { kind: .UnpairedSurrogate, .. })
+
+    let lone_lo: Result<Properties, IniError> = try parse_properties("k = \\uDE00\n")
+    assert lone_lo is .Err(IniError { kind: .UnpairedSurrogate, .. })
+}
+
+test "java properties: canonical serializer escaping & lossless roundtrip" {
+    let p: Properties = Properties.new()
+    p.insert("a b=c:d#e!f", "  leading and internal  ")
+    p.insert("controls", "\t\n\r\u{c}\\")
+    p.insert("unicode", "café 字 😀")
+
+    let out: str = write_properties(p)
+    assert out.contains("a\\ b\\=c\\:d\\#e\\!f=\\ \\ leading and internal  \n")
+    assert out.contains("controls=\\t\\n\\r\\f\\\\\n")
+    assert out.contains("\\u00E9")
+    assert out.contains("\\uD83D\\uDE00")
+
+    let reparsed: Properties = parse_properties(out)?
+    assert reparsed == p
+
+    // UTF-8 mode (escape_unicode: false) with header comment & sorted keys
+    let out_utf8: str = write_properties_opt(
+        p,
+        PropertiesWriteOption {
+            escape_unicode: false,
+            kv_separator: " = ",
+            header_comment: .Some("Generated config"),
+            sort_keys: true,
+            ..PropertiesWriteOption.default()
+        },
+    )
+    assert out_utf8.starts_with("#Generated config\n")
+    assert out_utf8.contains("unicode = café 字 😀\n")
+    assert parse_properties(out_utf8)? == p
+}

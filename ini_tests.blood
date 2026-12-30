@@ -1,0 +1,470 @@
+/// Core INI conformance test suite porting key upstream `zonyitoo/rust-ini` tests plus
+/// typed accessors, JSON conversion, sorting, and large-section SecureMap indexing.
+namespace ini
+
+// --- Properties API tests (ported from rust-ini) ---
+
+test "property replace, append, get_all, remove, remove_all" {
+    let props: Properties = Properties.new()
+    props.insert("k1", "v1")
+    assert props.get("k1") == .Some("v1")
+    assert props.get_all("k1") == ["v1"]
+
+    props.insert("k1", "v2")
+    assert props.get("k1") == .Some("v2")
+    assert props.get_all("k1") == ["v2"]
+
+    let p2: Properties = Properties.new()
+    p2.append("k1", "v1")
+    assert p2.get("k1") == .Some("v1")
+    p2.append("k1", "v2")
+    assert p2.get("k1") == .Some("v1")
+    assert p2.get_last("k1") == .Some("v2")
+    assert p2.get_all("k1") == ["v1", "v2"]
+    assert p2.len() == 1u64
+    assert p2.entries_len() == 2u64
+    assert p2.get_all("k2").is_empty()
+
+    let removed_one: Option<str> = p2.remove("k1")
+    assert removed_one == .Some("v1")
+    assert p2.get("k1") == .Some("v2")
+
+    p2.append("k1", "v3")
+    let removed_all: Vec<str> = p2.remove_all("k1")
+    assert removed_all == ["v2", "v3"]
+    assert !p2.contains_key("k1")
+}
+
+test "large section promotes to SecureMap index seamlessly" {
+    let props: Properties = Properties.new()
+    for i in 0u64..40u64 {
+        props.insert("key_$i", "val_$i")
+    }
+    assert props.len() == 40u64
+    assert props.get("key_0") == .Some("val_0")
+    assert props.get("key_19") == .Some("val_19")
+    assert props.get("key_39") == .Some("val_39")
+    assert props.get("missing") == .None
+
+    props.append("key_19", "val_19_dup")
+    assert props.get_all("key_19") == ["val_19", "val_19_dup"]
+    assert props.get_last("key_19") == .Some("val_19_dup")
+    assert props.len() == 40u64
+    assert props.entries_len() == 41u64
+
+    props.insert("key_19", "val_19_only")
+    assert props.get_all("key_19") == ["val_19_only"]
+    assert props.entries_len() == 40u64
+
+    assert props.remove("key_0") == .Some("val_0")
+    assert props.len() == 39u64
+    assert !props.contains_key("key_0")
+    assert props.get("key_39") == .Some("val_39")
+}
+
+// --- General section & basic loading tests (ported from rust-ini) ---
+
+test "new ini has empty general section" {
+    let doc: Ini = Ini.new()
+    assert doc.len() == 1u64
+    let gen: view Properties = match doc.general_section() {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert gen.is_empty()
+}
+
+test "load empty input and empty lines" {
+    let d1: Ini = parse("")?
+    assert d1.len() == 1u64
+    assert d1.section(.None).is_some()
+
+    let d2: Ini = parse("\n\n\n")?
+    assert d2.len() == 1u64
+    assert d2.get_from(.None, "anything") == .None
+}
+
+test "load with empty general section and valid input including inline section" {
+    let d1: Ini = parse("[sec1]\nkey1=val1\n")?
+    assert d1.len() == 2u64
+    assert d1.get_from(.Some("sec1"), "key1") == .Some("val1")
+    assert d1.get_from_or(.Some("sec1"), "missing", "fallback") == "fallback"
+
+    let d2: Ini = parse("[sec1]\nkey1=val1\nkey2=377\n[sec2]foo=bar\n")?
+    assert d2.len() == 3u64
+    assert d2.get_from(.Some("sec1"), "key1") == .Some("val1")
+    assert d2.get_from(.Some("sec1"), "key2") == .Some("377")
+    assert d2.get_from(.Some("sec2"), "foo") == .Some("bar")
+
+    // Without trailing newline
+    let d3: Ini = parse("[sec1]\nkey1=val1\nkey2=377\n[sec2]foo=bar")?
+    assert d3.get_from(.Some("sec2"), "foo") == .Some("bar")
+}
+
+test "empty values, CRLF, CR, and UTF-8 BOM stripping" {
+    let d_empty: Ini = parse("key1=\nkey2=val2\n")?
+    assert d_empty.len() == 1u64
+    assert d_empty.get_from(.None, "key1") == .Some("")
+    assert d_empty.get_from(.None, "key2") == .Some("val2")
+
+    let d_crlf: Ini = parse("key1=val1\r\nkey2=val2\r\n")?
+    assert d_crlf.get_from(.None, "key1") == .Some("val1")
+    assert d_crlf.get_from(.None, "key2") == .Some("val2")
+
+    let d_cr: Ini = parse("key1=val1\rkey2=val2\r")?
+    assert d_cr.get_from(.None, "key1") == .Some("val1")
+    assert d_cr.get_from(.None, "key2") == .Some("val2")
+
+    let bom_bytes: [u8; 20] = [
+        0xefu8, 0xbbu8, 0xbfu8,
+        '[', 'T', 'e', 's', 't', ']',
+        'K', 'e', 'y', '=', 'V', 'a', 'l', 'u', 'e', '\n', ' ',
+    ]
+    let d_bom: Ini = parse_bytes(bom_bytes)?
+    assert d_bom.get_from(.Some("Test"), "Key") == .Some("Value")
+
+    let d_bom_str: Ini = parse("\u{feff}[Test]Key=Value\n")?
+    assert d_bom_str.get_from(.Some("Test"), "Key") == .Some("Value")
+}
+
+// --- Comments & inline comments (ported from rust-ini) ---
+
+test "comments: semicolon, sharp, and indented comments (rust-ini #155)" {
+    let d1: Ini = parse("; abcdefghijklmn\n")?
+    assert d1.len() == 1u64
+
+    let d2: Ini = parse("\n[section name]\nname = hello\n# abcdefg\n")?
+    assert d2.get_from(.Some("section name"), "name") == .Some("hello")
+
+    // Issue #155: indented comments must NOT swallow the next key
+    let d3: Ini = parse("[s]\na=1\n  ; c\nb=2\n")?
+    assert d3.get_from(.Some("s"), "a") == .Some("1")
+    assert d3.get_from(.Some("s"), "b") == .Some("2")
+
+    let d4: Ini = parse("[s]\na=1\n  # c\nb=2\n")?
+    assert d4.get_from(.Some("s"), "a") == .Some("1")
+    assert d4.get_from(.Some("s"), "b") == .Some("2")
+}
+
+test "inline comments disabled by default and enabled via option" {
+    let input_default: str = "\n[section name]\nname = hello # abcdefg\ngender = mail ; abdddd\n"
+    let d_off: Ini = parse(input_default)?
+    assert d_off.get_from(.Some("section name"), "name") == .Some("hello # abcdefg")
+    assert d_off.get_from(.Some("section name"), "gender") == .Some("mail ; abdddd")
+
+    // Inline comment on section line when disabled must fail with InlineCommentNotAllowed
+    let r_bad: Result<Ini, IniError> = try parse("[section name] # bad\na=1\n")
+    assert r_bad is .Err(IniError { kind: .InlineCommentNotAllowed, .. })
+
+    let input_on: str = "\n[section name] # comment in section line\nname = hello # abcdefg\ngender = mail ; abdddd\naddress = web#url ;# eeeeee\nphone = 01234\t# tab before comment\nphone2 = 56789\t # tab + space\nphone3 = 43210 \t# space + tab\n"
+    let opt: ParseOption = ParseOption { allow_inline_comments: true, ..ParseOption.default() }
+    let d_on: Ini = parse_opt(input_on, opt)?
+    assert d_on.get_from(.Some("section name"), "name") == .Some("hello")
+    assert d_on.get_from(.Some("section name"), "gender") == .Some("mail")
+    assert d_on.get_from(.Some("section name"), "address") == .Some("web#url")
+    assert d_on.get_from(.Some("section name"), "phone") == .Some("01234")
+    assert d_on.get_from(.Some("section name"), "phone2") == .Some("56789")
+    assert d_on.get_from(.Some("section name"), "phone3") == .Some("43210")
+}
+
+// --- Delimiters, quoting, escapes, and line continuations ---
+
+test "colon delimiter, quoting, multiline quotes, partial quoting, and no-quote" {
+    let d_colon: Ini = parse("[s]\nname: hello\ngender : mail\n")?
+    assert d_colon.get_from(.Some("s"), "name") == .Some("hello")
+    assert d_colon.get_from(.Some("s"), "gender") == .Some("mail")
+
+    let d_dq: Ini = parse("[s]\nKey = \"Value\"\nMulti = \"Value\nOtherline\"\nKeep = \"Value   # not comment ; at all\"\n")?
+    assert d_dq.get_from(.Some("s"), "Key") == .Some("Value")
+    assert d_dq.get_from(.Some("s"), "Multi") == .Some("Value\nOtherline")
+    assert d_dq.get_from(.Some("s"), "Keep") == .Some("Value   # not comment ; at all")
+
+    let d_sq: Ini = parse("[s]\nKey = 'Value'\nMulti = 'Value\nOtherline'\nKeep = 'Value   # not ; comment'\n")?
+    assert d_sq.get_from(.Some("s"), "Key") == .Some("Value")
+    assert d_sq.get_from(.Some("s"), "Multi") == .Some("Value\nOtherline")
+    assert d_sq.get_from(.Some("s"), "Keep") == .Some("Value   # not ; comment")
+
+    // Mid-string apostrophe in unquoted value
+    let d_tr: Ini = parse("[Test]\nComment[tr]=İnternet'e erişin\nComment[uk]=Доступ до Інтернету\n")?
+    assert d_tr.get_from(.Some("Test"), "Comment[tr]") == .Some("İnternet'e erişin")
+    assert d_tr.get_from(.Some("Test"), "Comment[uk]") == .Some("Доступ до Інтернету")
+
+    // Whitespace inside quotes preserved
+    let d_ws: Ini = parse("[Foo]\nKey=   \"  quoted with whitespace \"  \n")?
+    assert d_ws.get_from(.Some("Foo"), "Key") == .Some("  quoted with whitespace ")
+
+    // Partial quoting (double & single)
+    let d_pd: Ini = parse("[Section]\nA=\"quote\" arg0\nB='single' arg1\n")?
+    assert d_pd.get_from(.Some("Section"), "A") == .Some("quote arg0")
+    assert d_pd.get_from(.Some("Section"), "B") == .Some("single arg1")
+
+    // Quote disabled
+    let d_nq: Ini = parse_opt(
+        "[Desktop Entry]\nExec = \"/path/to/exe with space\" arg\n",
+        ParseOption { enabled_quote: false, ..ParseOption.default() },
+    )?
+    assert d_nq.get_from(.Some("Desktop Entry"), "Exec") == .Some("\"/path/to/exe with space\" arg")
+}
+
+test "escapes, noescape, unicode escapes, and line continuations" {
+    let d_noesc: Ini = parse_noescape("path=C:\\Windows\\Some\\Folder\\")?
+    assert d_noesc.get_from(.None, "path") == .Some("C:\\Windows\\Some\\Folder\\")
+
+    let d_cont: Ini = parse_noescape("[s]\nKey = Value \\\nOtherline\n")?
+    assert d_cont.get_from(.Some("s"), "Key") == .Some("Value Otherline")
+
+    let d_cont_ic: Ini = parse_opt(
+        "[s]\nKey = Value \\\n# c1\n; c2\n   # c3\nOtherline\n",
+        ParseOption { enabled_escape: false, allow_inline_comments: true, ..ParseOption.default() },
+    )?
+    assert d_cont_ic.get_from(.Some("s"), "Key") == .Some("Value    Otherline")
+
+    let d_esc: Ini = parse("a=\\0\\a\\b\\t\\r\\n\\v\\f\\\\\\\"\\'\nb=\\x00e9\\x5b57\\u2728\\uD83D\\uDE00\\u{1F431}\n")?
+    assert d_esc.get_from(.None, "a") == .Some("\u{0}\u{7}\u{8}\t\r\n\u{b}\u{c}\\\"'")
+    assert d_esc.get_from(.None, "b") == .Some("é字✨😀🐱")
+}
+
+// --- Indented multiline, AWS leading whitespace, brackets in section names, case-insensitivity ---
+
+test "indented multiline value (rust-ini parity)" {
+    let input: str = "\n[Foo]\nbar =\n    u\n    v\n\nbaz = w\n  x # comment\n   y \n\n z #2\nbla = a\n"
+    let d1: Ini = parse_opt(
+        input,
+        ParseOption { enabled_indented_multiline: true, ..ParseOption.default() },
+    )?
+    assert d1.get_from(.Some("Foo"), "bar") == .Some("u\nv")
+    assert d1.get_from(.Some("Foo"), "baz") == .Some("w\nx # comment\ny\n\nz #2")
+    assert d1.get_from(.Some("Foo"), "bla") == .Some("a")
+
+    let d2: Ini = parse_opt(
+        input,
+        ParseOption { enabled_indented_multiline: true, allow_inline_comments: true, ..ParseOption.default() },
+    )?
+    assert d2.get_from(.Some("Foo"), "baz") == .Some("w\nx\ny\n\nz")
+}
+
+test "preserve leading whitespace in keys (AWS config style)" {
+    let input: str = "[profile dev]\nservices=my-services\n\n[services my-services]\ndynamodb=\n  endpoint_url=http://localhost:8000\n"
+    let opt: ParseOption = ParseOption { enabled_preserve_key_leading_whitespace: true, ..ParseOption.default() }
+    let d: Ini = parse_opt(input, opt)?
+    assert d.get_from(.Some("services my-services"), "  endpoint_url") == .Some("http://localhost:8000")
+    assert format(d) == input
+
+    // Indented sections remain sections even when preserving key indentation
+    let d2: Ini = parse_opt("[SectionA]\nKey1=Value1\n\n\t  [SectionB]\n\t  Key2=Value2", opt)?
+    assert d2.get_from(.Some("SectionA"), "Key1") == .Some("Value1")
+    assert d2.get_from(.Some("SectionB"), "\t  Key2") == .Some("Value2")
+}
+
+test "brackets in section names (rust-ini #84)" {
+    let opt: ParseOption = ParseOption { brackets_in_section_names: true, ..ParseOption.default() }
+    let d1: Ini = parse_opt("\n[[*]]\na = b\nc = d\n", opt)?
+    assert d1.get_from(.Some("[*]"), "a") == .Some("b")
+    assert d1.get_from(.Some("[*]"), "c") == .Some("d")
+
+    let d2: Ini = parse_opt("\n[a[b]c]\na = b\n", opt)?
+    assert d2.get_from(.Some("a[b]c"), "a") == .Some("b")
+
+    let d3: Ini = parse_opt("\n[[*]]\t\t\na = b\n", opt)?
+    assert d3.get_from(.Some("[*]"), "a") == .Some("b")
+
+    let r_bad: Result<Ini, IniError> = try parse_opt("\n[[*]]xx\na = b\n", opt)
+    assert r_bad is .Err(IniError { kind: .TrailingSectionChars, .. })
+}
+
+test "case-insensitive sections and keys" {
+    let opt: ParseOption = ParseOption {
+        case_insensitive_keys: true,
+        case_insensitive_sections: true,
+        ..ParseOption.default()
+    }
+    let d: Ini = parse_opt("[SecTION]\nKeY=value\n", opt)?
+    assert d.get_from(.Some("section"), "key") == .Some("value")
+    assert d.get_from(.Some("SECTION"), "KEY") == .Some("value")
+}
+
+// --- Duplicate sections, insertion order, CRUD, and writer policies ---
+
+test "duplicate sections (WireGuard / rust-ini #49) and insertion order" {
+    let input: str = "\n[Peer]\nfoo = a\nbar = b\n\n[Peer]\nfoo = c\nbar = d\n\n[Peer]\nfoo = e\nbar = f\n"
+    let d: Ini = parse(input)?
+    let peers: Vec<Properties> = d.section_all(.Some("Peer"))
+    assert peers.len() == 3u64
+    assert peers[0u64].get("foo") == .Some("a")
+    assert peers[1u64].get("foo") == .Some("c")
+    assert peers[2u64].get("foo") == .Some("e")
+    assert d.get_all_from(.Some("Peer"), "foo") == ["a", "c", "e"]
+    assert d.get_last_from(.Some("Peer"), "foo") == .Some("e")
+
+    let ordered: Ini = parse("none2 = n2\n[SB]\np2 = 2\n[SA]\nx2 = 2\n[SC]\ncd1 = x\n[xC]\nxd = x\n")?
+    let secs: Vec<Option<str>> = ordered.sections()
+    assert secs.len() == 5u64
+    assert secs[0u64] == .None
+    assert secs[1u64] == .Some("SB")
+    assert secs[2u64] == .Some("SA")
+    assert secs[3u64] == .Some("SC")
+    assert secs[4u64] == .Some("xC")
+}
+
+test "CRUD set_to, append_to, delete_from, delete_section" {
+    let d: Ini = Ini.new()
+    d.set_to(.Some("PHP"), "engine", "On")
+    assert d.get_from(.Some("PHP"), "engine") == .Some("On")
+    d.set_to(.Some("PHP"), "engine", "Off")
+    assert d.get_from(.Some("PHP"), "engine") == .Some("Off")
+
+    d.append_to(.Some("foo"), "a", "1")
+    d.append_to(.Some("foo"), "a", "2")
+    assert d.get_all_from(.Some("foo"), "a") == ["1", "2"]
+    assert d.delete_from(.Some("foo"), "a") == .Some("1")
+    assert d.get_all_from(.Some("foo"), "a") == ["2"]
+
+    let del_sec: Option<Properties> = d.delete_section(.Some("PHP"))
+    assert del_sec.is_some()
+    assert d.section(.Some("PHP")).is_none()
+}
+
+test "writer: escape policies, line separators, kv separator, sorting, multiline indent" {
+    assert escape_ini_str("\u{0}\u{7}\n字'\"✨🐱", .Nothing) == "\u{0}\u{7}\n字'\"✨🐱"
+    assert escape_ini_str("\\a\\b\\", .Basics) == "\\\\a\\\\b\\\\"
+    assert escape_ini_str("\u{0}\u{7}\u{8}\u{1b}\u{7f}\t\r\n", .Basics) == "\\0\\a\\b\\x001b\\x007f\\t\\r\\n"
+    assert escape_ini_str(":=;#", .Basics) == ":=;#"
+    assert escape_ini_str(":=;#", .Reserved) == "\\:\\=\\;\\#"
+    assert escape_ini_str("é£∳字✨", .BasicsUnicode) == "\\x00e9\\x00a3\\x2233\\x5b57\\x2728"
+    assert escape_ini_str("🐱😉", .BasicsUnicode) == "🐱😉"
+    assert escape_ini_str("🐱😉", .BasicsUnicodeExtended) == "\\x1f431\\x1f609"
+
+    let d: Ini = Ini.new()
+    d.set_to(.Some("Section2"), "Key2", "V2")
+    d.set_to(.Some("Section2"), "Key1", "V1")
+    d.set_to(.Some("Section1"), "Key1", "Value")
+    assert format_opt(d, WriteOption { line_separator: .CRLF, ..WriteOption.default() })
+        == "[Section2]\r\nKey2=V2\r\nKey1=V1\r\n\r\n[Section1]\r\nKey1=Value\r\n"
+    assert format_opt(d, WriteOption { kv_separator: " = ", sort_sections: true, sort_keys: true, ..WriteOption.default() })
+        == "[Section1]\nKey1 = Value\n\n[Section2]\nKey1 = V1\nKey2 = V2\n"
+
+    // Write multiline value roundtrip
+    let dm: Ini = Ini.new()
+    dm.set_to(.Some("test"), "key", "lorem ipsum\ndolor sit amet,\n\nconsectetur.")
+    let written: str = format_opt(dm, WriteOption { indent_multiline_value: true, ..WriteOption.default() })
+    assert written == "[test]\nkey=lorem ipsum\n\tdolor sit amet,\n\t\n\tconsectetur.\n"
+    let reparsed: Ini = parse_opt(written, ParseOption { enabled_indented_multiline: true, ..ParseOption.default() })?
+    assert reparsed.get_from(.Some("test"), "key") == .Some("lorem ipsum\ndolor sit amet,\n\nconsectetur.")
+}
+
+// --- Error diagnostics (line, col, byte_offset) ---
+
+test "error diagnostics report exact 1-based line, col, and 0-based byte_offset" {
+    let r1: Result<Ini, IniError> = try parse("\n\\x")
+    match r1 {
+        .Err(e) => {
+            assert e.line == 2u64
+            assert e.col == 3u64
+            assert e.byte_offset == 3u64
+            assert e.kind == .UnexpectedEof
+            assert e.format().contains("2:3")
+        },
+        .Ok(_) => assert false,
+    }
+
+    let r2: Result<Ini, IniError> = try parse("[unclosed\na=1")
+    assert r2 is .Err(IniError { kind: .UnclosedSection, .. })
+
+    let r3: Result<Ini, IniError> = try parse("[s]\n=noname\n")
+    match r3 {
+        .Err(e) => {
+            assert e.kind == .MissingKey
+            assert e.line == 2u64
+            assert e.col == 1u64
+        },
+        .Ok(_) => assert false,
+    }
+
+    let r4: Result<Ini, IniError> = try parse("[s]\nk=\"unclosed\n")
+    assert r4 is .Err(IniError { kind: .UnclosedQuote, .. })
+
+    // Invalid surrogate codepoint from rust-ini's invalid_codepoint test (`=\xDFFFFF`)
+    let r5: Result<Ini, IniError> = try parse("k=\\xDFFFFF\n")
+    assert r5 is .Err(IniError { kind: .InvalidCodePoint, .. })
+
+    // Invalid UTF-8 bytes
+    let bad_utf8: [u8; 3] = [0xffu8, 0xfeu8, 0x00u8]
+    let r6: Result<Ini, IniError> = try parse_bytes(bad_utf8)
+    assert r6 is .Err(IniError { kind: .InvalidUtf8, .. })
+}
+
+// --- Ergonomic typed getters & JSON export ---
+
+test "typed getters: get_bool, get_i64, get_u64, get_f64" {
+    let input: str = "[cfg]\nb1=true\nb2=YES\nb3=on\nb4=1\nb5=false\nb6=No\nb7=OFF\nb8=0\nb_bad=maybe\nport=8080\nneg=-42\nratio=3.14159\nbad_num=xyz\n"
+    let d: Ini = parse(input)?
+    assert d.get_bool(.Some("cfg"), "b1")? == .Some(true)
+    assert d.get_bool(.Some("cfg"), "b2")? == .Some(true)
+    assert d.get_bool(.Some("cfg"), "b3")? == .Some(true)
+    assert d.get_bool(.Some("cfg"), "b4")? == .Some(true)
+    assert d.get_bool(.Some("cfg"), "b5")? == .Some(false)
+    assert d.get_bool(.Some("cfg"), "b6")? == .Some(false)
+    assert d.get_bool(.Some("cfg"), "b7")? == .Some(false)
+    assert d.get_bool(.Some("cfg"), "b8")? == .Some(false)
+    assert d.get_bool(.Some("cfg"), "missing")? == .None
+    assert d.get_bool_or(.Some("cfg"), "b_bad", true)
+    assert d.get_bool_or(.Some("cfg"), "missing", false) == false
+
+    let r_bool: Result<Option<bool>, IniError> = try d.get_bool(.Some("cfg"), "b_bad")
+    assert r_bool is .Err(IniError { kind: .InvalidBool, .. })
+
+    assert d.get_i64(.Some("cfg"), "port")? == .Some(8080i64)
+    assert d.get_i64(.Some("cfg"), "neg")? == .Some(-42i64)
+    assert d.get_u64(.Some("cfg"), "port")? == .Some(8080u64)
+    assert d.get_i64_or(.Some("cfg"), "bad_num", 99i64) == 99i64
+
+    let r_int: Result<Option<i64>, IniError> = try d.get_i64(.Some("cfg"), "bad_num")
+    assert r_int is .Err(IniError { kind: .InvalidInt, .. })
+
+    let f: Option<f64> = d.get_f64(.Some("cfg"), "ratio")?
+    match f {
+        .Some(v) => assert v > 3.14 && v < 3.15,
+        .None => assert false,
+    }
+    let r_flt: Result<Option<f64>, IniError> = try d.get_f64(.Some("cfg"), "bad_num")
+    assert r_flt is .Err(IniError { kind: .InvalidFloat, .. })
+}
+
+test "to_json and to_json_pretty cover general, named, multi-value, and duplicate sections" {
+    let input: str = "root = ok\n[server]\nhost = localhost\ntag = a\ntag = b\n[Peer]\nid = 1\n[Peer]\nid = 2\n"
+    let d: Ini = parse(input)?
+    let j: str = to_json(d)
+    assert j == "{\"root\":\"ok\",\"server\":{\"host\":\"localhost\",\"tag\":[\"a\",\"b\"]},\"Peer\":[{\"id\":\"1\"},{\"id\":\"2\"}]}"
+    let jp: str = to_json_pretty(d)
+    assert jp.contains("\"server\"")
+    assert jp.contains("\n")
+
+    let p: Properties = Properties.new()
+    p.insert("a", "1")
+    p.append("b", "x")
+    p.append("b", "y")
+    assert p.to_json() == "{\"a\":\"1\",\"b\":[\"x\",\"y\"]}"
+    assert p.to_json_pretty().contains("\"b\"")
+}
+
+test "custom comment_chars, ColonOnly delimiter, ReservedUnicode/Everything, and clear" {
+    let opt: ParseOption = ParseOption {
+        comment_chars: ('%', '!'),
+        kv_delimiters: .ColonOnly,
+        ..ParseOption.default()
+    }
+    let d: Ini = parse_opt("% comment\n! comment2\n[sec]\nurl: http://a=b\n", opt)?
+    assert d.get_from(.Some("sec"), "url") == .Some("http://a=b")
+    assert d.to_string_policy(.ReservedUnicode) == "[sec]\nurl=http\\://a\\=b\n"
+    assert escape_ini_str("=é🐱", .ReservedUnicode) == "\\=\\x00e9🐱"
+    assert escape_ini_str("=é🐱", .ReservedUnicodeExtended) == "\\=\\x00e9\\x1f431"
+    assert escape_ini_str("=é🐱", .Everything) == "\\=\\x00e9\\x1f431"
+
+    d.clear()
+    assert d.is_empty()
+    assert d.len() == 0u64
+}
+
