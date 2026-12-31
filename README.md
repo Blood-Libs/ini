@@ -174,6 +174,27 @@ assert ini.parse_properties(canonical)? == props
 - **Raw fast-path `get_raw_key`:** By design, `get_raw_key` returns a zero-allocation `view str` directly into the input buffer without unescaping escape sequences or stitching multi-line continuations. Use `parse` or `parse_document` when unescaped/multiline decoded values are needed.
 - **Java `.properties` encoding:** `parse_properties` / `parse_properties_bytes` operate on UTF-8 input (matching Java 9+ `.properties` UTF-8 support); legacy ISO-8859-1 byte files with raw high bytes should be transcoded to UTF-8 first (ASCII + `\uXXXX` files work directly).
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`9179191707185619641`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 51-ini Benchmark Workload (Standard INI Parsing & Canonical Section/Key Traversal)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.485 ms/call | 0.585 ms/call | **Blood 1.21× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1672 KiB | 2412 KiB | -31% |
+| **Native ELF binary** (stripped release) | 199.9 KiB | 366.2 KiB | -45% |
+| **Release build time** (cold) | 2.1s | 4.2s | 2.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.096 ms/call | 0.786 ms/call | Rust 1.39× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 55.7 KiB / **19.8 KiB** | 90.4 KiB / 32.7 KiB | -40% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 37.4 KiB / **16.7 KiB** | 59.8 KiB / 27.0 KiB | -38% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0` (1.76s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.21× faster natively** (`0.485 ms` vs `0.585 ms`) and Rust leads **1.39×** in WASM32 (-38% `Oz` gz), with `0 unsafe`, `caps: []`, -45% native ELF, and -31% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Licensed under the **MIT License** — see [`LICENSE`](./LICENSE) and [`NOTICE.md`](./NOTICE.md).
