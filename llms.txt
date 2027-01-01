@@ -1,0 +1,30 @@
+# ini (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) format-preserving INI, Git-config subsections, and Java .properties parser, DOM, and serializer
+
+- Version: v0.1.0
+- Package name: ini
+- Install: `blood pkg add github:Blood-Libs/ini@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/ini
+- Docs: https://blood-libs.github.io/ini/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.485 ms vs Rust 0.585 ms (1.21x Rust/Blood)
+- WASM32: Blood 1.096 ms vs Rust 0.786 ms
+- Native ELF: Blood 199.9 KiB vs Rust 366.2 KiB (-45%)
+- Peak RSS: Blood 1672 KiB vs Rust 2412 KiB (-31%)
+
+## Modules (9 source files, 5930 LOC, 34 pub fn)
+- `document.blood` (984 LOC, 4 pub fn, 3 pub types)
+- `error.blood` (93 LOC, 0 pub fn, 2 pub types)
+- `fast.blood` (872 LOC, 6 pub fn, 1 pub types)
+- `ini.blood` (771 LOC, 0 pub fn, 4 pub types)
+- `options.blood` (308 LOC, 0 pub fn, 6 pub types)
+- `parser.blood` (995 LOC, 7 pub fn, 0 pub types)
+- `properties.blood` (361 LOC, 6 pub fn, 0 pub types)
+- `typed.blood` (367 LOC, 6 pub fn, 0 pub types)
+- `writer.blood` (218 LOC, 5 pub fn, 0 pub types)
